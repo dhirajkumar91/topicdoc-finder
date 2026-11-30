@@ -6,12 +6,263 @@ import {
   ChevronUp,
   Loader2,
   Database,
+  ExternalLink,
 } from 'lucide-react'
 import { searchKnowledgeBase } from '../services/searchService'
 
 function formatScore(score) {
   if (typeof score !== 'number') return 'N/A'
   return `${(score * 100).toFixed(1)}%`
+}
+
+
+function renderInlineEmphasis(text) {
+  const parts = String(text).split(/(\*\*[^*]+\*\*|__[^_]+__)/g)
+
+  return parts.map((part, index) => {
+    const isMarkdownBold =
+      (part.startsWith('**') && part.endsWith('**')) ||
+      (part.startsWith('__') && part.endsWith('__'))
+
+    if (isMarkdownBold) {
+      return (
+        <strong key={`emphasis-${index}`} className="font-bold text-slate-900">
+          {part.slice(2, -2)}
+        </strong>
+      )
+    }
+
+    return <span key={`text-${index}`}>{part}</span>
+  })
+}
+
+function isPassageHeading(line) {
+  const text = line.trim()
+
+  if (!text || text.length > 100) return false
+  if (/^(?:[•●▪◦‣*-]|\(?\d{1,2}[.)])\s+/.test(text)) return false
+  if (/[.!?;]$/.test(text)) return false
+
+  // Explicit numbered headings, e.g. "2.1 Dataset" or "3 Results".
+  if (/^\d+(?:\.\d+)*\.?\s+[A-Z]/.test(text)) return true
+
+  // Common academic section/subsection labels.
+  if (/^(abstract|introduction|background|related work|literature review|materials and methods|material and methods|methods|methodology|experimental setup|dataset|data collection|results|discussion|key findings|limitations|future work|conclusion|conclusions|references|acknowledgements|acknowledgments)(\s|:|$)/i.test(text)) {
+    return true
+  }
+
+  // Short title-like lines are likely headings in extracted PDF text.
+  const words = text.split(/\s+/)
+  const titleCaseWords = words.filter((word) =>
+    /^[A-Z][A-Za-z0-9'’()/+-]*$/.test(word) ||
+    /^(of|and|in|for|to|with|on|by|from|the|a|an)$/i.test(word)
+  )
+
+  return (
+    words.length <= 9 &&
+    titleCaseWords.length / words.length >= 0.75 &&
+    !/[,]/.test(text)
+  )
+}
+
+function getBulletContent(line) {
+  const match = line.match(
+    /^\s*(?:[•●▪◦‣]|[-–—]|\(?\d{1,2}[.)])\s+(.+)$/
+  )
+
+  return match ? match[1].trim() : null
+}
+
+function FormattedPassage({ content }) {
+  if (typeof content !== 'string' || !content.trim()) return null
+
+  const lines = content.replace(/\r\n?/g, '\n').split('\n')
+  const blocks = []
+  let paragraphLines = []
+
+  const flushParagraph = () => {
+    if (!paragraphLines.length) return
+
+    const paragraph = paragraphLines
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .join(' ')
+
+    if (paragraph) {
+      blocks.push({ type: 'paragraph', text: paragraph })
+    }
+
+    paragraphLines = []
+  }
+
+  lines.forEach((rawLine) => {
+    const line = rawLine.trim()
+
+    if (!line) {
+      flushParagraph()
+      return
+    }
+
+    const bulletContent = getBulletContent(line)
+
+    if (bulletContent !== null) {
+      flushParagraph()
+      blocks.push({ type: 'bullet', text: bulletContent })
+      return
+    }
+
+    if (isPassageHeading(line)) {
+      flushParagraph()
+      blocks.push({ type: 'heading', text: line })
+      return
+    }
+
+    paragraphLines.push(line)
+  })
+
+  flushParagraph()
+
+  return (
+    <div className="space-y-4 text-[15px] leading-8 text-slate-700">
+      {blocks.map((block, index) => {
+        if (block.type === 'heading') {
+          return (
+            <h5
+              key={`heading-${index}`}
+              className="pt-1 text-base font-bold leading-7 text-slate-900"
+            >
+              {renderInlineEmphasis(block.text)}
+            </h5>
+          )
+        }
+
+        if (block.type === 'bullet') {
+          return (
+            <div
+              key={`bullet-${index}`}
+              className="flex items-start gap-3 pl-1 text-[15px] font-semibold leading-7 text-slate-800"
+            >
+              <span
+                aria-hidden="true"
+                className="mt-[11px] h-2 w-2 shrink-0 rounded-full bg-indigo-500"
+              />
+              <p className="min-w-0 flex-1">
+                {renderInlineEmphasis(block.text)}
+              </p>
+            </div>
+          )
+        }
+
+        return (
+          <p key={`paragraph-${index}`} className="text-justify leading-8">
+            {renderInlineEmphasis(block.text)}
+          </p>
+        )
+      })}
+    </div>
+  )
+}
+
+
+
+function renderPassageBlock(block, index) {
+  const text = typeof block?.text === 'string' ? block.text.trim() : ''
+  if (!text) return null
+
+  switch (block.type) {
+    case 'heading':
+      return (
+        <h5
+          key={`structured-heading-${index}`}
+          className="mt-5 first:mt-0 border-l-4 border-indigo-500 pl-3 text-base font-bold leading-7 text-slate-900"
+        >
+          {renderInlineEmphasis(text)}
+        </h5>
+      )
+
+    case 'list_item': {
+      const markerMatch = text.match(/^(?:[•●▪◦‣▪*-]|\(?\d{1,3}[.)]|[a-zA-Z][.)])\s+/)
+      const itemText = markerMatch ? text.slice(markerMatch[0].length) : text
+      return (
+        <div
+          key={`structured-list-${index}`}
+          className="flex items-start gap-3 py-1 pl-2 text-[15px] leading-7 text-slate-700"
+        >
+          <span
+            aria-hidden="true"
+            className="mt-3 h-2 w-2 shrink-0 rounded-full bg-indigo-500"
+          />
+          <p className="min-w-0 flex-1">{renderInlineEmphasis(itemText)}</p>
+        </div>
+      )
+    }
+
+    case 'metadata':
+      return (
+        <aside
+          key={`structured-metadata-${index}`}
+          className="my-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs leading-6 text-slate-500"
+        >
+          {renderInlineEmphasis(text)}
+        </aside>
+      )
+
+    case 'paragraph':
+    default:
+      return (
+        <p
+          key={`structured-paragraph-${index}`}
+          className="text-[15px] leading-8 text-slate-700"
+        >
+          {renderInlineEmphasis(text)}
+        </p>
+      )
+  }
+}
+
+function PassageDisplay({ passage, expanded, onToggle }) {
+  const blocks = Array.isArray(passage.blocks)
+    ? passage.blocks.filter((block) => block && typeof block.text === 'string' && block.text.trim())
+    : []
+
+  const hasStructuredBlocks = blocks.length > 0
+
+  return (
+    <div>
+      <div className={expanded ? '' : 'relative max-h-[440px] overflow-hidden'}>
+        {hasStructuredBlocks ? (
+          <div className="space-y-3">
+            {blocks.map((block, index) => renderPassageBlock(block, index))}
+          </div>
+        ) : (
+          <FormattedPassage content={passage.content} />
+        )}
+        {!expanded && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-white via-white/95 to-transparent" />
+        )}
+      </div>
+
+      {(hasStructuredBlocks || (passage.content || '').length > 1400) && (
+        <button
+          type="button"
+          onClick={onToggle}
+          className="mt-3 inline-flex items-center gap-2 rounded-lg border border-indigo-100 bg-indigo-50 px-3 py-2 text-sm font-semibold text-indigo-700 transition hover:bg-indigo-100"
+        >
+          {expanded ? (
+            <>
+              <ChevronUp size={16} />
+              Show less
+            </>
+          ) : (
+            <>
+              <ChevronDown size={16} />
+              Read full passage
+            </>
+          )}
+        </button>
+      )}
+    </div>
+  )
 }
 
 function getTableRows(table) {
@@ -276,191 +527,6 @@ function isNumericCell(value) {
 
   return /^[-+]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)%?$/.test(normalized)
 }
-function normalizeTableValue(value) {
-  return String(value ?? '')
-    .toLowerCase()
-    .replace(/[\u00a0\s]+/g, '')
-    .replace(/[^a-z0-9%+-]/g, '')
-}
-
-function collectTableValues(value, output = []) {
-  if (value == null) return output
-
-  if (Array.isArray(value)) {
-    value.forEach((item) => collectTableValues(item, output))
-    return output
-  }
-
-  if (typeof value === 'object') {
-    Object.values(value).forEach((item) => collectTableValues(item, output))
-    return output
-  }
-
-  if (typeof value === 'string' || typeof value === 'number') {
-    const text = String(value).trim()
-    if (text) output.push(text)
-  }
-
-  return output
-}
-
-function passageOverlapsTablePage(passage, table) {
-  const passageStart = Number(passage?.page_start)
-  const passageEnd = Number(passage?.page_end ?? passage?.page_start)
-  const tableStart = Number(table?.page_start)
-  const tableEnd = Number(table?.page_end ?? table?.page_start)
-
-  // If page metadata is missing, rely on content evidence instead.
-  if (![passageStart, passageEnd, tableStart, tableEnd].every(Number.isFinite)) {
-    return true
-  }
-
-  return passageStart <= tableEnd && tableStart <= passageEnd
-}
-
-function removeEmbeddedTableText(content, tables = [], passage = {}) {
-  if (!content) return ''
-
-  let cleaned = String(content)
-  const relevantTables = tables.filter((table) =>
-    passageOverlapsTablePage(passage, table)
-  )
-
-  if (!relevantTables.length) return cleaned.trim()
-
-  const normalizeWithMap = (value) => {
-    let normalized = ''
-    const originalIndexes = []
-
-    for (let index = 0; index < value.length; index += 1) {
-      const character = value[index]
-      if (/[a-z0-9]/i.test(character)) {
-        normalized += character.toLowerCase()
-        originalIndexes.push(index)
-      }
-    }
-
-    return { normalized, originalIndexes }
-  }
-
-  // First handle chunks that contain the table caption. Keep the explanatory
-  // text before the caption; the structured table is rendered below.
-  const contentMap = normalizeWithMap(cleaned)
-  let earliestTableStart = -1
-
-  for (const table of relevantTables) {
-    const title = String(table.table_title || '').trim()
-    if (title.length >= 12) {
-      const normalizedTitle = normalizeWithMap(title).normalized
-      if (normalizedTitle.length >= 12) {
-        const matchIndex = contentMap.normalized.indexOf(normalizedTitle)
-        if (matchIndex !== -1) {
-          const originalIndex = contentMap.originalIndexes[matchIndex]
-          if (earliestTableStart === -1 || originalIndex < earliestTableStart) {
-            earliestTableStart = originalIndex
-          }
-        }
-      }
-    }
-  }
-
-  if (earliestTableStart === -1) {
-    for (const table of relevantTables) {
-      const number = table.table_number ?? table.table_index
-      if (number == null) continue
-      const safeNumber = String(number).replace(/[^0-9]/g, '')
-      if (!safeNumber) continue
-      const captionPattern = new RegExp(
-        `(?:^|\\n)\\s*Table\\s*${safeNumber}\\s*[:.]?`,
-        'i'
-      )
-      const match = captionPattern.exec(cleaned)
-      if (match) {
-        const originalIndex = match.index + (match[0].startsWith('\n') ? 1 : 0)
-        if (earliestTableStart === -1 || originalIndex < earliestTableStart) {
-          earliestTableStart = originalIndex
-        }
-      }
-    }
-  }
-
-  if (earliestTableStart !== -1) {
-    cleaned = cleaned.slice(0, earliestTableStart)
-    return cleaned.replace(/[\s|;,:-]+$/g, '').trim()
-  }
-
-  // Captions are often absent from PDF chunks. Build a vocabulary from the
-  // structured cells so table values can still be recognized in flattened
-  // (one-cell-per-line or column-major) extraction output.
-  const tableValues = new Set()
-  for (const table of relevantTables) {
-    collectTableValues(table.column_headers, [])
-      .concat(collectTableValues(table.table_data, []))
-      .concat(collectTableValues(table.table_text, []))
-      .forEach((value) => {
-        const normalized = normalizeTableValue(value)
-        if (normalized.length >= 2) tableValues.add(normalized)
-      })
-  }
-
-  const lines = cleaned.split(/\r?\n/)
-  const meaningfulLines = lines
-    .map((line) => line.trim())
-    .filter(Boolean)
-
-  if (!meaningfulLines.length) return ''
-
-  const normalizedLines = meaningfulLines.map(normalizeTableValue)
-  const matchingCellLines = normalizedLines.filter((line) =>
-    line && tableValues.has(line)
-  ).length
-
-  const cellMatchRatio = matchingCellLines / meaningfulLines.length
-  const shortLineRatio =
-    meaningfulLines.filter((line) => line.length <= 55).length /
-    meaningfulLines.length
-  const structuredLineRatio =
-    meaningfulLines.filter((line) =>
-      /^(?:[a-z]{3,}\s*)?\d{1,2}(?:st|nd|rd|th)?$|^[-+]?\d[\d,.]*%?[-.]?$|^[-+]?\d[\d,.]*\s*%$|^[a-z][a-z\s-]{1,24}$/i.test(line)
-    ).length / meaningfulLines.length
-
-  // Table-only chunks are commonly short, line-oriented lists of dates,
-  // percentages, state names and numeric cells. Do not render them as prose.
-  const isTableDominated =
-    meaningfulLines.length >= 7 &&
-    (
-      (matchingCellLines >= 5 && cellMatchRatio >= 0.35) ||
-      (shortLineRatio >= 0.78 && structuredLineRatio >= 0.62 &&
-        matchingCellLines >= 3)
-    )
-
-  if (isTableDominated) return ''
-
-  // For mixed prose/table chunks, remove individual lines that are exact
-  // matches for structured cells while retaining the explanatory paragraphs.
-  const filteredLines = lines.filter((line) => {
-    const normalized = normalizeTableValue(line)
-    return !normalized || !tableValues.has(normalized)
-  })
-
-  const remaining = filteredLines.join('\n').trim()
-
-  // A final safeguard: if the remaining content still consists almost
-  // entirely of short numeric/date fragments, suppress it as table content.
-  const remainingLines = remaining.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-  if (
-    remainingLines.length >= 7 &&
-    remainingLines.filter((line) => line.length <= 55).length / remainingLines.length >= 0.85 &&
-    remainingLines.filter((line) => /[\d%]/.test(line)).length / remainingLines.length >= 0.6
-  ) {
-    return ''
-  }
-
-  return remaining
-    .replace(/[\s|;,:-]+$/g, '')
-    .trim()
-}
-
 function TablePreview({ table, compact = false }) {
   const { columns, rows } = getTableRows(table)
 
@@ -556,6 +622,7 @@ export default function UserSearch() {
 
   const [expandedPapers, setExpandedPapers] = useState({})
   const [expandedTables, setExpandedTables] = useState({})
+  const [expandedPassages, setExpandedPassages] = useState({})
 
   const handleSearch = async (e) => {
     e.preventDefault()
@@ -573,6 +640,7 @@ export default function UserSearch() {
 
     setExpandedPapers({})
     setExpandedTables({})
+    setExpandedPassages({})
 
     try {
       const data = await searchKnowledgeBase(query.trim())
@@ -601,6 +669,13 @@ export default function UserSearch() {
     setExpandedTables((prev) => ({
       ...prev,
       [tableId]: !prev[tableId],
+    }))
+  }
+
+  const togglePassage = (passageKey) => {
+    setExpandedPassages((prev) => ({
+      ...prev,
+      [passageKey]: !prev[passageKey],
     }))
   }
 
@@ -691,16 +766,11 @@ export default function UserSearch() {
               const paperTables = relevantTables.filter(
                 (table) => table.document_id === paper.document_id
               )
-              const passages = (paper.relevant_passages || [])
-                .map((passage) => ({
-                  ...passage,
-                  displayContent: removeEmbeddedTableText(
-                    passage.content,
-                    paperTables,
-                    passage
-                  ),
-                }))
-                .filter((passage) => passage.displayContent)
+              // Keep passage text exactly as returned from the original PDF.
+              // Tables are rendered separately below; do not edit passage evidence.
+              const passages = (paper.relevant_passages || []).filter(
+                (passage) => typeof passage.content === 'string' && passage.content.length > 0
+              )
 
               const passageCount = passages.length
 
@@ -741,6 +811,19 @@ export default function UserSearch() {
                           )}
                         </div>
                       </div>
+
+                      {paper.pdf_url && (
+                        <a
+                          href={paper.pdf_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-2 shrink-0 text-sm font-medium text-indigo-600 hover:text-indigo-800 transition"
+                          aria-label={`Open PDF for ${paper.title || 'research paper'}`}
+                        >
+                          <ExternalLink size={16} />
+                          Open PDF
+                        </a>
+                      )}
                     </div>
 
                     {/* Expand button */}
@@ -780,7 +863,7 @@ export default function UserSearch() {
                                   {passages.map((passage, index) => (
                                     <article
                                       key={`passage-${passage.chunk_id || index}`}
-                                      className="bg-white border border-slate-200 rounded-xl p-5"
+                                      className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm"
                                     >
                                       <div className="flex flex-wrap items-center gap-2 mb-3">
                                         <span className="text-xs font-semibold text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-md">
@@ -802,14 +885,70 @@ export default function UserSearch() {
                                           </span>
                                         )}
 
+                                        {passage.source_precision && (
+                                          <span
+                                            className={`text-xs px-2 py-1 rounded-md font-medium ${
+                                              passage.source_precision === 'exact'
+                                                ? 'bg-emerald-50 text-emerald-700'
+                                                : 'bg-amber-50 text-amber-700'
+                                            }`}
+                                            title={
+                                              passage.source_precision === 'exact'
+                                                ? 'Text is sliced using recorded source offsets.'
+                                                : 'Legacy page-level fallback; exact character offsets are unavailable.'
+                                            }
+                                          >
+                                            {passage.source_precision === 'exact'
+                                              ? 'Exact source range'
+                                              : 'Page-level source'}
+                                          </span>
+                                        )}
+
                                         <span className="text-xs text-emerald-700 ml-auto">
                                           {formatScore(passage.similarity_score)}
                                         </span>
                                       </div>
 
-                                      <p className="text-sm leading-7 text-slate-700 whitespace-pre-wrap">
-                                        {passage.displayContent}
-                                      </p>
+                                      <div className="rounded-lg bg-white">
+                                        <PassageDisplay
+                                          passage={passage}
+                                          expanded={Boolean(expandedPassages[`${paper.document_id}-${passage.chunk_id || index}`])}
+                                          onToggle={() => togglePassage(`${paper.document_id}-${passage.chunk_id || index}`)}
+                                        />
+                                      </div>
+
+                                      {Array.isArray(passage.source_spans) &&
+                                        passage.source_spans.length > 0 && (
+                                          <details className="mt-3 border-t border-slate-100 pt-3">
+                                            <summary className="cursor-pointer text-xs font-medium text-slate-500 hover:text-slate-700">
+                                              View source-location details ({passage.source_spans.length} {passage.source_spans.length === 1 ? 'span' : 'spans'})
+                                            </summary>
+                                            <div className="mt-2 space-y-2">
+                                              {passage.source_spans.map((span, spanIndex) => (
+                                                <div
+                                                  key={`${span.page_number}-${span.page_text_start}-${spanIndex}`}
+                                                  className="rounded-lg bg-slate-50 border border-slate-100 px-3 py-2 text-xs text-slate-600"
+                                                >
+                                                  <div className="font-medium text-slate-700">
+                                                    Page {span.page_number}
+                                                  </div>
+                                                  <div className="mt-1">
+                                                    Character range: {span.page_text_start}–{span.page_text_end}
+                                                  </div>
+                                                  {span.block_number != null && (
+                                                    <div>Block: {span.block_number}</div>
+                                                  )}
+                                                  {span.line_number != null && (
+                                                    <div>Line: {span.line_number}</div>
+                                                  )}
+                                                  {span.coordinates != null && (
+                                                    <div>Page coordinates: {JSON.stringify(span.coordinates)}</div>
+                                                  )}
+                                                </div>
+                                              ))}
+                                            </div>
+                                          </details>
+                                        )}
                                     </article>
                                   ))}
                                 </div>

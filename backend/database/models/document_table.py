@@ -5,6 +5,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Text,
     UniqueConstraint,
@@ -34,6 +35,18 @@ class DocumentTable(Base):
         CheckConstraint(
             "page_start > 0 AND page_end >= page_start",
             name="ck_document_tables_page_range",
+        ),
+        Index(
+            "ix_document_tables_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_with={
+                "m": 16,
+                "ef_construction": 64,
+            },
+            postgresql_ops={
+                "embedding": "vector_cosine_ops",
+            },
         ),
     )
 

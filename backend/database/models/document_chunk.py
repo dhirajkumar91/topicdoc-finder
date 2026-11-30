@@ -1,15 +1,17 @@
+
 import uuid
 
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Text,
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from pgvector.sqlalchemy import Vector
@@ -41,6 +43,18 @@ class DocumentChunk(Base):
         CheckConstraint(
             "character_count > 0",
             name="ck_document_chunks_character_count",
+        ),
+        Index(
+            "ix_document_chunks_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_with={
+                "m": 16,
+                "ef_construction": 64,
+            },
+            postgresql_ops={
+                "embedding": "vector_cosine_ops",
+            },
         ),
     )
 
@@ -94,6 +108,15 @@ class DocumentChunk(Base):
     character_count: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
+    )
+
+    # Exact source locations of the text represented by this chunk.
+    # Each entry identifies a portion of the original PDF page text.
+    source_spans: Mapped[list] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default="[]",
     )
 
     embedding: Mapped[list[float]] = mapped_column(

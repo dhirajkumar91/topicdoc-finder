@@ -1,4 +1,3 @@
-
 import re
 
 
@@ -21,121 +20,226 @@ TOP_LEVEL_HEADINGS = {
 
 
 def normalize_heading(text):
+    """Normalize heading text for reliable comparison."""
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def _trim_line_record(line):
+    """Return visible line text and its exact page-relative source offsets."""
+    text = line.get("text", "")
+    start = line.get("text_start")
+    end = line.get("text_end")
+
+    if start is None or end is None:
+        raise ValueError(
+            "Source-aware text lines must contain text_start and text_end."
+        )
+
+    left_trim = len(text) - len(text.lstrip())
+    right_trimmed = len(text.rstrip())
+    trimmed = text[left_trim:right_trimmed]
+
+    if not trimmed:
+        return None
+
+    return {
+        "text": trimmed,
+        "page_number": line["page_number"],
+        "page_text_start": int(start) + left_trim,
+        "page_text_end": int(start) + right_trimmed,
+        "source_line_text_start": int(start),
+        "source_line_text_end": int(end),
+        "coordinates": line.get("coordinates"),
+        "block_number": line.get("block_number"),
+        "line_number": line.get("line_number"),
+    }
+
+
+def _fallback_lines_from_pages(pages):
     """
-    Normalize heading text for reliable comparison.
+    Compatibility path for callers that do not supply text_lines.
+
+    This calculates offsets directly from the page's canonical text. The
+    production document-processing flow should pass extractor-provided lines.
     """
-    return re.sub(r"\s+", " ", text).strip().lower()
+    lines = []
+    for page in pages:
+        page_number = page["page_number"]
+        page_text = page.get("text", "")
+        offset = 0
+        for line_number, raw_line in enumerate(page_text.splitlines(keepends=True), 1):
+            content = raw_line.rstrip("\r\n")
+            record = {
+                "page_number": page_number,
+                "line_number": line_number,
+                "text": content,
+                "text_start": offset,
+                "text_end": offset + len(content),
+            }
+            if content.strip():
+                lines.append(record)
+            offset += len(raw_line)
+    return lines
 
 
-def split_into_sections(pages, headings):
+def split_into_sections(pages, headings, text_lines=None):
     """
-    Split PDF content into non-empty sections while preserving
-    parent-child heading relationships.
+    Split canonical page text into sections while preserving exact provenance.
 
-    Preserves:
-    - Section titles
-    - Parent section titles
-    - Page numbers
-    - Section content
+    Each section contains:
+    - section_title and parent_section_title
+    - page_start and page_end
+    - content: a section-level text view made from source lines
+    - page_spans: compatibility mappings from section offsets to page offsets
+    - source_spans: detailed source mappings, including line coordinates
 
-    Ignores:
-    - Content before the first detected heading
-    - Standalone page numbers
-    - Empty sections
+    Section offsets refer to section["content"]. Page offsets refer to the
+    canonical pages[n]["text"] string created by pdf_extractor.py. End offsets
+    are exclusive Python Unicode character offsets.
     """
-
     sections = []
 
-    heading_lookup = {
-        normalize_heading(heading["text"]): heading["text"]
+    if text_lines is None:
+        text_lines = _fallback_lines_from_pages(pages)
+
+    heading_keys = {
+        (
+            heading["page_number"],
+            heading.get("text_start"),
+            heading.get("text_end"),
+        )
         for heading in headings
+        if heading.get("text_start") is not None
+        and heading.get("text_end") is not None
     }
+
+    # Offset-based matching is authoritative. Text matching is retained for
+    # compatibility with older heading records that do not carry offsets.
+    heading_lookup = {}
+    for heading in headings:
+        heading_lookup.setdefault(
+            normalize_heading(heading["text"]), heading["text"]
+        )
 
     current_section_title = None
     current_parent_title = None
     active_parent_title = None
-
-    current_page_start = None
-    current_page_end = None
-    current_content = []
+    current_content_lines = []
 
     def save_section():
-        """
-        Save the current section only when it contains text.
-        """
-
-        if current_section_title is None:
+        if current_section_title is None or not current_content_lines:
             return
 
-        content = "\n".join(current_content).strip()
+        content_parts = []
+        page_spans = []
+        source_spans = []
+        section_offset = 0
 
-        if not content:
+        for index, item in enumerate(current_content_lines):
+            if index:
+                content_parts.append("\n")
+                section_offset += 1
+
+            line_text = item["text"]
+            section_start = section_offset
+            section_end = section_start + len(line_text)
+            content_parts.append(line_text)
+
+            source_span = {
+                "page_number": item["page_number"],
+                "section_text_start": section_start,
+                "section_text_end": section_end,
+                "page_text_start": item["page_text_start"],
+                "page_text_end": item["page_text_end"],
+                "block_number": item.get("block_number"),
+                "line_number": item.get("line_number"),
+                "coordinates": item.get("coordinates"),
+            }
+            source_spans.append(source_span)
+
+            # Keep the previous page_spans shape available to existing code.
+            page_spans.append({
+                "page_number": item["page_number"],
+                "start": section_start,
+                "end": section_end,
+                "page_text_start": item["page_text_start"],
+                "page_text_end": item["page_text_end"],
+            })
+            section_offset = section_end
+
+        content = "".join(content_parts)
+        if not content.strip():
+            return
+
+        source_pages = sorted({span["page_number"] for span in source_spans})
+        if not source_pages:
             return
 
         sections.append({
             "section_title": current_section_title,
             "parent_section_title": current_parent_title,
-            "page_start": current_page_start,
-            "page_end": current_page_end,
+            "page_start": source_pages[0],
+            "page_end": source_pages[-1],
             "content": content,
+            "page_spans": page_spans,
+            "source_spans": source_spans,
         })
 
-    for page in pages:
+    # Sort by page and extraction order. The extractor emits these in page order.
+    ordered_lines = sorted(
+        text_lines,
+        key=lambda item: (
+            item["page_number"],
+            item.get("text_start", 0),
+            item.get("line_number", 0),
+        ),
+    )
 
-        page_number = page["page_number"]
+    for raw_line in ordered_lines:
+        item = _trim_line_record(raw_line)
+        if item is None:
+            continue
 
-        for line in page["text"].splitlines():
+        line = item["text"]
+        normalized_line = normalize_heading(line)
 
-            line = line.strip()
+        # Prefer exact page-relative heading offsets where available. This
+        # prevents an ordinary body line with the same text from being treated
+        # as a heading merely because its wording matches.
+        is_detected_heading = (
+            item["page_number"],
+            item["source_line_text_start"],
+            item["source_line_text_end"],
+        ) in heading_keys
 
-            if not line:
-                continue
+        if not is_detected_heading and not heading_keys:
+            is_detected_heading = normalized_line in heading_lookup
 
-            # Ignore standalone page numbers.
-            if re.fullmatch(r"\d{1,4}", line):
-                continue
+        if is_detected_heading:
+            save_section()
+            current_section_title = heading_lookup.get(
+                normalized_line, line
+            )
 
-            normalized_line = normalize_heading(line)
+            if normalized_line in TOP_LEVEL_HEADINGS:
+                active_parent_title = current_section_title
+                current_parent_title = None
+            else:
+                current_parent_title = active_parent_title
 
-            # Check whether the line is a detected heading.
-            if normalized_line in heading_lookup:
+            current_content_lines = []
+            continue
 
-                # Save the previous content-bearing section.
-                save_section()
+        if re.fullmatch(r"\d{1,4}", line.strip()):
+            continue
 
-                current_section_title = heading_lookup[
-                    normalized_line
-                ]
+        if current_section_title is None:
+            continue
 
-                # A top-level heading starts a new parent section.
-                if normalized_line in TOP_LEVEL_HEADINGS:
+        current_content_lines.append(item)
 
-                    active_parent_title = current_section_title
-                    current_parent_title = None
-
-                else:
-                    # Keep the current parent for all its subsections.
-                    current_parent_title = active_parent_title
-
-                current_page_start = page_number
-                current_page_end = page_number
-                current_content = []
-
-                continue
-
-            # Ignore front matter before the first heading.
-            if current_section_title is None:
-                continue
-
-            current_content.append(line)
-            current_page_end = page_number
-
-    # Save the final section.
     save_section()
-
     return sections
-
-
 
 
 def find_chunk_boundary(text, start, max_end):
@@ -148,53 +252,39 @@ def find_chunk_boundary(text, start, max_end):
     3. Word boundary
     4. Hard character boundary
     """
-
     if max_end >= len(text):
         return len(text)
 
     minimum_end = start + int((max_end - start) * 0.70)
 
-    # Prefer paragraph boundaries.
     boundary = text.rfind("\n\n", minimum_end, max_end)
-
     if boundary != -1:
         return boundary
 
-    # Next, prefer sentence boundaries.
     sentence_matches = list(
         re.finditer(r"[.!?]\s+", text[minimum_end:max_end])
     )
-
     if sentence_matches:
         return minimum_end + sentence_matches[-1].end()
 
-    # Next, prefer word boundaries.
     boundary = text.rfind(" ", minimum_end, max_end)
-
     if boundary != -1:
         return boundary
 
     return max_end
 
 
-def chunk_text(text, chunk_size=1200, overlap=200):
+def _chunk_text_with_offsets(text, chunk_size=1200, overlap=200):
     """
-    Split text into overlapping chunks.
-
-    Tries to preserve paragraph, sentence, and word boundaries,
-    including when calculating the next chunk's starting position.
+    Split text into overlapping chunks and preserve offsets into the exact
+    section content passed to this function.
     """
-
     if chunk_size <= 0:
         raise ValueError("chunk_size must be greater than zero.")
-
     if overlap < 0:
         raise ValueError("overlap cannot be negative.")
-
     if overlap >= chunk_size:
         raise ValueError("overlap must be smaller than chunk_size.")
-
-    text = text.strip()
 
     if not text:
         return []
@@ -203,32 +293,84 @@ def chunk_text(text, chunk_size=1200, overlap=200):
     start = 0
 
     while start < len(text):
-
         max_end = min(start + chunk_size, len(text))
-
         end = find_chunk_boundary(text, start, max_end)
 
-        chunk = text[start:end].strip()
+        content_start = start
+        content_end = end
 
-        if chunk:
-            chunks.append(chunk)
+        while content_start < content_end and text[content_start].isspace():
+            content_start += 1
+        while content_end > content_start and text[content_end - 1].isspace():
+            content_end -= 1
+
+        content = text[content_start:content_end]
+        if content:
+            chunks.append({
+                "content": content,
+                "content_start": content_start,
+                "content_end": content_end,
+            })
 
         if end >= len(text):
             break
 
-        # Calculate the approximate next starting position.
         next_start = max(start + 1, end - overlap)
-
-        # Move forward to the next word boundary.
         while next_start < end and not text[next_start - 1].isspace():
             next_start += 1
-
         if next_start >= end:
             next_start = end
 
         start = next_start
 
     return chunks
+
+
+def chunk_text(text, chunk_size=1200, overlap=200):
+    """Public text-only chunking function; preserves the list-of-strings API."""
+    return [
+        chunk["content"]
+        for chunk in _chunk_text_with_offsets(
+            text=text,
+            chunk_size=chunk_size,
+            overlap=overlap,
+        )
+    ]
+
+
+def _source_spans_for_chunk(section, chunk_start, chunk_end):
+    """
+    Intersect a chunk's section offsets with section source spans and translate
+    the overlap into exact page-relative offsets.
+    """
+    result = []
+
+    for span in section.get("source_spans", []):
+        overlap_start = max(chunk_start, span["section_text_start"])
+        overlap_end = min(chunk_end, span["section_text_end"])
+
+        if overlap_start >= overlap_end:
+            continue
+
+        page_start = (
+            span["page_text_start"]
+            + overlap_start
+            - span["section_text_start"]
+        )
+        page_end = page_start + (overlap_end - overlap_start)
+
+        result.append({
+            "page_number": span["page_number"],
+            "section_text_start": overlap_start,
+            "section_text_end": overlap_end,
+            "page_text_start": page_start,
+            "page_text_end": page_end,
+            "block_number": span.get("block_number"),
+            "line_number": span.get("line_number"),
+            "coordinates": span.get("coordinates"),
+        })
+
+    return result
 
 
 def chunk_sections(
@@ -238,23 +380,14 @@ def chunk_sections(
     include_references=False,
 ):
     """
-    Convert extracted sections into smaller overlapping chunks.
-
-    Each chunk retains:
-    - Chunk index
-    - Section title
-    - Parent section title
-    - Page range
-    - Text content
+    Convert sections into overlapping chunks while retaining exact source
+    provenance. source_spans map each chunk segment to canonical page text.
     """
-
     document_chunks = []
 
     for section in sections:
-
         section_title = section["section_title"]
 
-        # Keep bibliography content separate from semantic chunks.
         if (
             not include_references
             and normalize_heading(section_title)
@@ -262,26 +395,59 @@ def chunk_sections(
         ):
             continue
 
-        text_chunks = chunk_text(
+        text_chunks = _chunk_text_with_offsets(
             section["content"],
             chunk_size=chunk_size,
             overlap=overlap,
         )
 
-        for chunk_number, content in enumerate(
-            text_chunks,
-            start=1,
-        ):
+        for chunk_number, chunk in enumerate(text_chunks, start=1):
+            chunk_start = chunk["content_start"]
+            chunk_end = chunk["content_end"]
+
+            source_spans = _source_spans_for_chunk(
+                section, chunk_start, chunk_end
+            )
+
+            # Legacy sections may have page_spans but not detailed source spans.
+            if not source_spans:
+                source_spans = [
+                    {
+                        "page_number": span["page_number"],
+                        "section_text_start": max(chunk_start, span["start"]),
+                        "section_text_end": min(chunk_end, span["end"]),
+                        "page_text_start": None,
+                        "page_text_end": None,
+                        "block_number": None,
+                        "line_number": None,
+                        "coordinates": None,
+                    }
+                    for span in section.get("page_spans", [])
+                    if span["start"] < chunk_end and span["end"] > chunk_start
+                ]
+
+            source_pages = sorted({
+                span["page_number"] for span in source_spans
+            })
+            if not source_pages:
+                raise ValueError(
+                    f"Could not determine source pages for chunk "
+                    f"{len(document_chunks) + 1} in section '{section_title}'."
+                )
 
             document_chunks.append({
                 "chunk_index": len(document_chunks) + 1,
                 "section_chunk_index": chunk_number,
                 "section_title": section_title,
                 "parent_section_title": section["parent_section_title"],
-                "page_start": section["page_start"],
-                "page_end": section["page_end"],
-                "content": content,
-                "character_count": len(content),
+                "page_start": source_pages[0],
+                "page_end": source_pages[-1],
+                "source_pages": source_pages,
+                "content_start": chunk_start,
+                "content_end": chunk_end,
+                "source_spans": source_spans,
+                "content": chunk["content"],
+                "character_count": len(chunk["content"]),
             })
 
     return document_chunks

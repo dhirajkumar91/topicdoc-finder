@@ -10,6 +10,7 @@ from database.document_repository import (
     get_document_for_processing,
     retry_failed_document,
     recover_stale_documents,
+    prepare_all_documents_for_reprocessing,
 )
 
 from document_processor import process_document
@@ -280,6 +281,156 @@ def process_batch_documents(documents):
 
     finally:
         finish_processing()
+
+
+
+def process_all_pending_documents(total_documents):
+    """
+    Process all pending documents automatically in batches of 5.
+
+    Individual document failures will not stop the full operation.
+    """
+
+    batch_size = 5
+
+    try:
+        while processing_state["processed"] < total_documents:
+
+            # Fetch the next group of pending documents.
+            documents = get_pending_documents(limit=batch_size)
+
+            if not documents:
+                break
+
+            print(
+                f"\nStarting reprocessing batch. "
+                f"Fetched {len(documents)} documents."
+            )
+
+            for document in documents:
+
+                document_id = document["document_id"]
+                file_path = document["file_path"]
+
+                processing_state["current_document"] = {
+                    "document_id": str(document_id),
+                    "title": document["title"],
+                }
+
+                reset_document_progress()
+
+                print(
+                    f"\nReprocessing document: "
+                    f"{document['title']}"
+                )
+
+                try:
+                    result = process_document(
+                        document_id=document_id,
+                        file_path=file_path,
+                        progress_callback=update_document_progress,
+                    )
+
+                    if result["status"] == "completed":
+                        processing_state["completed"] += 1
+
+                    elif result["status"] == "skipped":
+                        print(
+                            f"Document skipped: {document_id}"
+                        )
+
+                except Exception as error:
+                    processing_state["failed"] += 1
+
+                    processing_state["current_stage"] = "Failed"
+                    processing_state["current_details"] = str(error)
+
+                    print(
+                        f"Failed to reprocess {document_id}: {error}"
+                    )
+
+                finally:
+                    # Count this document as attempted, whether
+                    # it completed, failed, or was skipped.
+                    processing_state["processed"] += 1
+
+                    processing_state["progress_percent"] = round(
+                        (
+                            processing_state["processed"]
+                            / total_documents
+                        ) * 100,
+                        2,
+                    )
+
+        processing_state["current_details"] = (
+            "Full reprocessing finished"
+        )
+
+    finally:
+        finish_processing()
+
+
+@router.post("/reprocess-all")
+def start_reprocessing_all_documents(
+    background_tasks: BackgroundTasks,
+):
+
+    if not processing_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Another processing job is already running.",
+        )
+
+    try:
+        # Recover documents left in processing state by an
+        # interrupted or abandoned processing job.
+        recover_stale_documents(stale_after_minutes=30)
+
+        # Prepare all eligible documents for reprocessing.
+        preparation = prepare_all_documents_for_reprocessing()
+
+        if preparation["status"] == "busy":
+            raise HTTPException(
+                status_code=409,
+                detail=preparation["message"],
+            )
+
+        total = preparation["total"]
+
+        if total == 0:
+            processing_lock.release()
+
+            return {
+                "status": "completed",
+                "message": "No documents found for reprocessing.",
+                "total": 0,
+            }
+
+        # Initialize the existing progress tracking system.
+        initialize_processing_state(
+            mode="reprocess_all",
+            total=total,
+        )
+
+        # Start the complete operation in the background.
+        background_tasks.add_task(
+            process_all_pending_documents,
+            total,
+        )
+
+        return {
+            "status": "started",
+            "message": (
+                f"Full reprocessing started for {total} PDFs."
+            ),
+            "total": total,
+        }
+
+    except Exception:
+        if processing_lock.locked():
+            processing_lock.release()
+
+        raise
 
 
 @router.post("/batch")

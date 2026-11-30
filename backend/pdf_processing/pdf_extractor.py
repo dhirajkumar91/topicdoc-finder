@@ -7,391 +7,251 @@ from copy import deepcopy
 
 
 
-def extract_text_from_pdf(file_path):
-    """
-    Extract text from a PDF file page by page.
-
-    Returns a list of dictionaries containing:
-    - Page number
-    - Extracted text
-    """
-
-
+def _validate_pdf_path(file_path):
+    """Validate a PDF path and return it as a Path object."""
     file_path = Path(file_path)
-
     if not file_path.exists():
-        raise FileNotFoundError(
-            f"PDF file not found: {file_path}"
-        )
-    
+        raise FileNotFoundError(f"PDF file not found: {file_path}")
     if file_path.suffix.lower() != ".pdf":
         raise ValueError("Only PDF files are supported.")
-    
-    extracted_pages = []
+    return file_path
 
-    try:
-        with pymupdf.open(file_path) as pdf:
 
-            for page_number, page in enumerate(pdf, start=1):
+def _bbox_to_coordinates(bbox):
+    """Convert a PyMuPDF bbox to a JSON-serializable coordinate dictionary."""
+    return {
+        "x0": float(bbox[0]), "y0": float(bbox[1]),
+        "x1": float(bbox[2]), "y1": float(bbox[3]),
+    }
 
-                page_text = page.get_text("text").strip()
 
-                extracted_pages.append({
+def _extract_source_aware_page(page, page_number):
+    """Extract one page into a canonical text string and source-aware records.
+
+    The canonical page text is assembled from the ordered text lines returned
+    by PyMuPDF's structured dictionary. Every line/span/block offset indexes
+    this exact string (Python Unicode character offsets; end-exclusive).
+    Coordinates remain PDF page coordinates and are not character offsets.
+    """
+    page_data = page.get_text("dict", sort=True)
+    page_parts = []
+    lines = []
+    blocks = []
+    formatted_spans = []
+    page_offset = 0
+    line_index = 0
+
+    for block_index, block in enumerate(page_data.get("blocks", []), start=1):
+        if block.get("type") != 0:
+            continue
+
+        block_line_records = []
+        block_start = None
+        block_end = None
+
+        for line_in_block, line in enumerate(block.get("lines", []), start=1):
+            spans = line.get("spans", [])
+
+            # Remove null bytes before building canonical page text or
+            # calculating any offsets. PostgreSQL text/JSONB cannot store
+            # null characters, and removing them later would shift offsets.
+            sanitized_span_texts = [
+                span.get("text", "").replace("\x00", "")
+                for span in spans
+            ]
+            line_text = "".join(sanitized_span_texts)
+            if not line_text.strip():
+                continue
+
+            # One newline separates consecutive retained lines. Its position
+            # is part of the canonical page text, but not part of either line.
+            if page_parts:
+                page_parts.append("\n")
+                page_offset += 1
+
+            line_start = page_offset
+            page_parts.append(line_text)
+            page_offset += len(line_text)
+            line_end = page_offset
+            line_index += 1
+            block_start = line_start if block_start is None else block_start
+            block_end = line_end
+
+            line_bbox = _bbox_to_coordinates(line.get("bbox", (0, 0, 0, 0)))
+            direction = tuple(line.get("dir", (1.0, 0.0)))
+            sizes = [
+                float(span.get("size", 0))
+                for span in spans if span.get("text", "").strip()
+            ]
+            line_record = {
+                "page_number": page_number,
+                "line_number": line_index,
+                "block_number": block_index,
+                "line_in_block": line_in_block,
+                "text": line_text,
+                "text_start": line_start,
+                "text_end": line_end,
+                "direction": direction,
+                "font_size": statistics.mean(sizes) if sizes else 0.0,
+                "coordinates": line_bbox,
+            }
+            lines.append(line_record)
+            block_line_records.append(line_record)
+
+            # Span offsets are calculated while appending the exact same span
+            # strings used to form line_text; no later string matching occurs.
+            span_offset = line_start
+            for span_index, (span, span_text) in enumerate(
+                zip(spans, sanitized_span_texts), start=1
+            ):
+                span_start = span_offset
+                span_end = span_start + len(span_text)
+                span_offset = span_end
+                if not span_text.strip():
+                    continue
+                flags = span.get("flags", 0)
+                formatted_spans.append({
                     "page_number": page_number,
-                    "text": page_text
+                    "block_number": block_index,
+                    "line_number": line_index,
+                    "span_number": span_index,
+                    "text": span_text,
+                    "text_start": span_start,
+                    "text_end": span_end,
+                    "font_name": span.get("font", ""),
+                    "font_size": float(span.get("size", 0)),
+                    "is_bold": bool(flags & 16),
+                    "is_italic": bool(flags & 2),
+                    "coordinates": _bbox_to_coordinates(span.get("bbox", (0, 0, 0, 0))),
                 })
 
-    except pymupdf.FileDataError as error:
-        raise ValueError(
-            f"Could not read PDF file: {error}"
-        ) from error
-    
-    return extracted_pages
+        if block_line_records:
+            block_text = "\n".join(item["text"] for item in block_line_records)
+            block_bbox = _bbox_to_coordinates(block.get("bbox", (0, 0, 0, 0)))
+            blocks.append({
+                "page_number": page_number,
+                "block_number": block_index,
+                "text": block_text,
+                "text_start": block_start,
+                "text_end": block_end,
+                "coordinates": block_bbox,
+                "direction": block_line_records[0]["direction"],
+            })
 
+    canonical_text = "".join(page_parts)
 
-
-
-def extract_text_blocks_from_pdf(file_path):
-    """
-    Extract individual text blocks from every PDF page.
-
-    Each block contains:
-    - Page number
-    - Block number
-    - Extracted text
-    - Bounding box coordinates (x0, y0, x1, y1)
-    """
-
-    file_path = Path(file_path)
-
-    if not file_path.exists():
-        raise FileNotFoundError(
-            f"PDF file not found: {file_path}"
+    # Detect headings using the same rules as the previous implementation,
+    # but retain the source offsets from the exact line record.
+    headings = []
+    if lines:
+        body_sizes = [item["font_size"] for item in lines if len(item["text"].strip()) > 80]
+        body_size = statistics.median(body_sizes) if body_sizes else statistics.median(
+            item["font_size"] for item in lines
         )
-
-    if file_path.suffix.lower() != ".pdf":
-        raise ValueError("Only PDF files are supported.")
-
-    extracted_blocks = []
-
-    try:
-        with pymupdf.open(file_path) as pdf:
-
-            for page_number, page in enumerate(pdf, start=1):
-
-                blocks = page.get_text("blocks")
-
-                for block_number, block in enumerate(blocks, start=1):
-
-                    x0, y0, x1, y1, text, *_ = block
-
-                    text = text.strip()
-
-                    if not text:
-                        continue
-
-                    extracted_blocks.append({
-                        "page_number": page_number,
-                        "block_number": block_number,
-                        "text": text,
-                        "coordinates": {
-                            "x0": x0,
-                            "y0": y0,
-                            "x1": x1,
-                            "y1": y1
-                        }
-                    })
-
-    except pymupdf.FileDataError as error:
-        raise ValueError(
-            f"Could not read PDF file: {error}"
-        ) from error
-
-    return extracted_blocks
-
-
-
-
-def extract_text_with_formatting(file_path):
-    """
-    Extract text with font and layout information.
-
-    Each text span contains:
-    - Page number
-    - Text
-    - Font name
-    - Font size
-    - Bold/italic flags
-    - Bounding box coordinates
-    """
-
-    file_path = Path(file_path)
-
-    if not file_path.exists():
-        raise FileNotFoundError(
-            f"PDF file not found: {file_path}"
+        numbered_pattern = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z]")
+        special = {"abstract", "acknowledgements", "acknowledgments", "references", "bibliography"}
+        abstract_index = next(
+            (i for i, item in enumerate(lines) if item["text"].strip().lower() == "abstract"),
+            None,
         )
+        start_index = abstract_index if abstract_index is not None else 0
+        inside_references = False
 
-    if file_path.suffix.lower() != ".pdf":
-        raise ValueError("Only PDF files are supported.")
-
-    extracted_spans = []
-
-    try:
-        with pymupdf.open(file_path) as pdf:
-
-            for page_number, page in enumerate(pdf, start=1):
-
-                page_data = page.get_text("dict")
-
-                for block in page_data["blocks"]:
-
-                    if block.get("type") != 0:
-                        continue
-
-                    for line in block["lines"]:
-
-                        for span in line["spans"]:
-
-                            text = span["text"].strip()
-
-                            if not text:
-                                continue
-
-                            font_name = span["font"]
-                            font_size = span["size"]
-                            font_flags = span["flags"]
-
-                            extracted_spans.append({
-                                "page_number": page_number,
-                                "text": text,
-                                "font_name": font_name,
-                                "font_size": font_size,
-                                "is_bold": bool(font_flags & 16),
-                                "is_italic": bool(font_flags & 2),
-                                "coordinates": {
-                                    "x0": span["bbox"][0],
-                                    "y0": span["bbox"][1],
-                                    "x1": span["bbox"][2],
-                                    "y1": span["bbox"][3]
-                                }
-                            })
-
-    except pymupdf.FileDataError as error:
-        raise ValueError(
-            f"Could not read PDF file: {error}"
-        ) from error
-
-    return extracted_spans
-
-
-
-def extract_headings_from_pdf(file_path):
-    """
-    Extract structural headings from a research paper.
-
-    Detection rules:
-    - Recognizes Abstract, Acknowledgements and References.
-    - Recognizes numbered sections and subsections.
-    - Recognizes short, bold section headings.
-    - Ignores author details and affiliations before Abstract.
-    - Ignores bibliography entries after References.
-    - Avoids treating long algorithm instructions as headings.
-
-    Returns a list containing:
-    - Page number
-    - Heading text
-    - Font size
-    - Bold status
-    - Bounding box coordinates
-    """
-
-    file_path = Path(file_path)
-
-    if not file_path.exists():
-        raise FileNotFoundError(
-            f"PDF file not found: {file_path}"
-        )
-
-    if file_path.suffix.lower() != ".pdf":
-        raise ValueError("Only PDF files are supported.")
-
-    extracted_headings = []
-    lines = []
-
-    try:
-        with pymupdf.open(file_path) as pdf:
-
-            # Step 1: Extract lines and formatting
-            for page_number, page in enumerate(pdf, start=1):
-
-                page_data = page.get_text("dict")
-
-                for block in page_data["blocks"]:
-
-                    if block.get("type") != 0:
-                        continue
-
-                    for line in block["lines"]:
-
-                        spans = line["spans"]
-
-                        text = "".join(
-                            span["text"] for span in spans
-                        ).strip()
-
-                        if not text:
-                            continue
-
-                        font_sizes = [
-                            span["size"]
-                            for span in spans
-                            if span["text"].strip()
-                        ]
-
-                        if not font_sizes:
-                            continue
-
-                        average_font_size = statistics.mean(
-                            font_sizes
-                        )
-
-                        is_bold = any(
-                            span["flags"] & 16
-                            for span in spans
-                            if span["text"].strip()
-                        )
-
-                        lines.append({
-                            "page_number": page_number,
-                            "text": text,
-                            "font_size": average_font_size,
-                            "is_bold": is_bold,
-                            "coordinates": {
-                                "x0": line["bbox"][0],
-                                "y0": line["bbox"][1],
-                                "x1": line["bbox"][2],
-                                "y1": line["bbox"][3]
-                            }
-                        })
-
-            if not lines:
-                return extracted_headings
-
-            # Step 2: Estimate body font size
-            body_font_sizes = [
-                line["font_size"]
-                for line in lines
-                if len(line["text"]) > 80
-            ]
-
-            if body_font_sizes:
-                body_font_size = statistics.median(
-                    body_font_sizes
-                )
+        for item in lines[start_index:]:
+            text = item["text"].strip()
+            normalized = text.lower()
+            if inside_references:
+                continue
+            is_special = normalized in special
+            if is_special:
+                is_heading = True
+            elif len(text) > 100:
+                is_heading = False
             else:
-                body_font_size = statistics.median(
-                    line["font_size"] for line in lines
+                is_numbered = bool(numbered_pattern.match(text)) and any(
+                    span["is_bold"]
+                    for span in formatted_spans
+                    if span["page_number"] == item["page_number"]
+                    and span["line_number"] == item["line_number"]
                 )
-
-            # Step 3: Define heading patterns
-            numbered_heading_pattern = re.compile(
-                r"^\d+(?:\.\d+)*\.?\s+[A-Z]"
-            )
-
-            special_headings = {
-                "abstract",
-                "acknowledgements",
-                "acknowledgments",
-                "references",
-                "bibliography",
-            }
-
-            # Step 4: Identify Abstract
-            abstract_index = None
-
-            for index, line in enumerate(lines):
-
-                if line["text"].strip().lower() == "abstract":
-                    abstract_index = index
-                    break
-
-            # If Abstract is not found, process the document
-            # from its beginning.
-            start_index = (
-                abstract_index
-                if abstract_index is not None
-                else 0
-            )
-
-            # Step 5: Detect structural headings
-            inside_references = False
-
-            for line in lines[start_index:]:
-
-                text = line["text"].strip()
-                normalized_text = text.lower()
-
-                # Stop processing after References
-                if inside_references:
-                    continue
-
-                # Explicitly recognized headings
-                if normalized_text in special_headings:
-
-                    extracted_headings.append({
-                        "page_number": line["page_number"],
-                        "text": text,
-                        "font_size": line["font_size"],
-                        "is_bold": line["is_bold"],
-                        "coordinates": line["coordinates"]
-                    })
-
-                    if normalized_text in {
-                        "references",
-                        "bibliography"
-                    }:
-                        inside_references = True
-
-                    continue
-
-                # Ignore long lines
-                if len(text) > 100:
-                    continue
-
-                # Detect numbered sections and subsections
-                is_numbered_heading = (
-                    bool(numbered_heading_pattern.match(text))
-                    and line["is_bold"]
-                )
-
-                # Detect short, bold, unnumbered headings
-                is_formatted_heading = (
-                    line["is_bold"]
-                    and line["font_size"] >= body_font_size
+                is_formatted = (
+                    any(span["is_bold"] for span in formatted_spans
+                        if span["page_number"] == item["page_number"]
+                        and span["line_number"] == item["line_number"])
+                    and item["font_size"] >= body_size
                     and len(text) <= 80
                     and not text.endswith((".", ",", ";", ":"))
                 )
+                is_heading = is_numbered or is_formatted
 
-                if (
-                    is_numbered_heading
-                    or is_formatted_heading
-                ):
+            if is_heading:
+                headings.append({
+                    "page_number": item["page_number"],
+                    "text": text,
+                    "text_start": item["text_start"],
+                    "text_end": item["text_end"],
+                    "font_size": item["font_size"],
+                    "is_bold": any(
+                        span["is_bold"] for span in formatted_spans
+                        if span["page_number"] == item["page_number"]
+                        and span["line_number"] == item["line_number"]
+                    ),
+                    "coordinates": item["coordinates"],
+                })
+                if normalized in {"references", "bibliography"}:
+                    inside_references = True
 
-                    extracted_headings.append({
-                        "page_number": line["page_number"],
-                        "text": text,
-                        "font_size": line["font_size"],
-                        "is_bold": line["is_bold"],
-                        "coordinates": line["coordinates"]
-                    })
+    return {
+        "page": {"page_number": page_number, "text": canonical_text},
+        "text_blocks": blocks,
+        "text_lines": lines,
+        "formatted_spans": formatted_spans,
+        "headings": headings,
+    }
 
+
+def extract_source_aware_text_from_pdf(file_path):
+    """Return pages, lines, blocks, spans and headings from one shared extraction."""
+    file_path = _validate_pdf_path(file_path)
+    pages, blocks, lines, spans, headings = [], [], [], [], []
+    try:
+        with pymupdf.open(file_path) as pdf:
+            for page_number, page in enumerate(pdf, start=1):
+                result = _extract_source_aware_page(page, page_number)
+                pages.append(result["page"])
+                blocks.extend(result["text_blocks"])
+                lines.extend(result["text_lines"])
+                spans.extend(result["formatted_spans"])
+                headings.extend(result["headings"])
     except pymupdf.FileDataError as error:
-        raise ValueError(
-            f"Could not read PDF file: {error}"
-        ) from error
+        raise ValueError(f"Could not read PDF file: {error}") from error
+    return {
+        "pages": pages,
+        "text_blocks": blocks,
+        "text_lines": lines,
+        "formatted_spans": spans,
+        "headings": headings,
+    }
 
-    return extracted_headings
+
+def extract_text_from_pdf(file_path):
+    """Extract canonical page text; offsets in related records index this text."""
+    return extract_source_aware_text_from_pdf(file_path)["pages"]
+
+
+def extract_text_blocks_from_pdf(file_path):
+    """Extract text blocks with canonical page-text offsets and coordinates."""
+    return extract_source_aware_text_from_pdf(file_path)["text_blocks"]
+
+
+def extract_text_with_formatting(file_path):
+    """Extract formatted spans with canonical page-text offsets."""
+    return extract_source_aware_text_from_pdf(file_path)["formatted_spans"]
+
+
+def extract_headings_from_pdf(file_path):
+    """Extract structural headings with canonical page-text offsets."""
+    return extract_source_aware_text_from_pdf(file_path)["headings"]
 
 
 def normalize_table_cell(value):
@@ -421,48 +281,8 @@ def normalize_table_cell(value):
 
 
 def extract_text_lines_from_pdf(file_path):
-    """Extract line-level text, bounding boxes, font size and writing direction.
-
-    Unlike ``get_text('blocks')``, this retains the direction vector needed to
-    recognize text rotated inside an otherwise normally oriented PDF page.
-    Coordinates are PyMuPDF page coordinates.
-    """
-    file_path = Path(file_path)
-    if not file_path.exists():
-        raise FileNotFoundError(f"PDF file not found: {file_path}")
-    if file_path.suffix.lower() != ".pdf":
-        raise ValueError("Only PDF files are supported.")
-
-    extracted_lines = []
-    try:
-        with pymupdf.open(file_path) as pdf:
-            for page_number, page in enumerate(pdf, start=1):
-                page_data = page.get_text("dict")
-                line_index = 0
-                for block in page_data.get("blocks", []):
-                    if block.get("type") != 0:
-                        continue
-                    for line in block.get("lines", []):
-                        spans = line.get("spans", [])
-                        text = "".join(span.get("text", "") for span in spans).strip()
-                        if not text:
-                            continue
-                        line_index += 1
-                        sizes = [span.get("size", 0) for span in spans if span.get("text", "").strip()]
-                        extracted_lines.append({
-                            "page_number": page_number,
-                            "line_number": line_index,
-                            "text": text,
-                            "direction": tuple(line.get("dir", (1.0, 0.0))),
-                            "font_size": statistics.mean(sizes) if sizes else 0.0,
-                            "coordinates": {
-                                "x0": line["bbox"][0], "y0": line["bbox"][1],
-                                "x1": line["bbox"][2], "y1": line["bbox"][3],
-                            },
-                        })
-    except pymupdf.FileDataError as error:
-        raise ValueError(f"Could not read PDF file: {error}") from error
-    return extracted_lines
+    """Extract lines with offsets into the canonical page text and geometry."""
+    return extract_source_aware_text_from_pdf(file_path)["text_lines"]
 
 
 def is_vertical_direction(direction, tolerance=0.25):
@@ -1913,16 +1733,15 @@ def process_pdf(file_path):
     if file_path.suffix.lower() != ".pdf":
         raise ValueError("Only PDF files are supported.")
 
-    # Extract all PDF components
-    pages = extract_text_from_pdf(file_path)
-
-    text_blocks = extract_text_blocks_from_pdf(file_path)
-
-    text_lines = extract_text_lines_from_pdf(file_path)
-
-    formatted_spans = extract_text_with_formatting(file_path)
-
-    headings = extract_headings_from_pdf(file_path)
+    # Extract all text representations from one structured page pass. All
+    # text_start/text_end values refer to the corresponding page's canonical
+    # pages[...]["text"] string. Table extraction remains its existing path.
+    source_data = extract_source_aware_text_from_pdf(file_path)
+    pages = source_data["pages"]
+    text_blocks = source_data["text_blocks"]
+    text_lines = source_data["text_lines"]
+    formatted_spans = source_data["formatted_spans"]
+    headings = source_data["headings"]
 
     raw_tables = extract_tables_from_pdf(file_path)
 

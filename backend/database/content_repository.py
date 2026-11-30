@@ -3,11 +3,41 @@ import uuid
 
 from sqlalchemy import delete, select
 
-from database.models import Document, DocumentChunk, DocumentTable
+from database.models import (
+    Document,
+    DocumentPage,
+    DocumentChunk,
+    DocumentTable,
+)
 from database.session import SessionLocal
 
 
 EMBEDDING_DIMENSION = 768
+
+
+def _remove_null_bytes(value):
+    """
+    Remove null bytes recursively from strings stored in PostgreSQL.
+
+    PostgreSQL text and JSONB values cannot contain null characters.
+    All other values and data structures are preserved.
+    """
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+
+    if isinstance(value, list):
+        return [_remove_null_bytes(item) for item in value]
+
+    if isinstance(value, tuple):
+        return [_remove_null_bytes(item) for item in value]
+
+    if isinstance(value, dict):
+        return {
+            _remove_null_bytes(key): _remove_null_bytes(item)
+            for key, item in value.items()
+        }
+
+    return value
 
 
 def _validate_embedding(embedding, record_type, record_index):
@@ -25,8 +55,140 @@ def _validate_embedding(embedding, record_type, record_index):
     return list(embedding)
 
 
-def _prepare_chunks(document_id, chunks):
-    if not chunks:
+def _prepare_pages(
+    document_id,
+    pages,
+    text_blocks,
+    text_lines,
+    formatted_spans,
+    headings,
+):
+    """
+    Prepare one DocumentPage record per extracted PDF page.
+
+    Original page text is stored in original_text.
+
+    Page-level extraction data is grouped using page_number
+    and stored in the corresponding JSONB columns.
+    """
+
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("Pages list cannot be empty.")
+
+    page_data = {}
+
+    for page in pages:
+        if not isinstance(page, dict):
+            raise ValueError("Each extracted page must be a dictionary.")
+
+        page_number = page.get("page_number")
+        original_text = page.get("text")
+
+        if (
+            not isinstance(page_number, int)
+            or isinstance(page_number, bool)
+            or page_number <= 0
+        ):
+            raise ValueError(
+                "Page number must be a positive integer."
+            )
+
+        if page_number in page_data:
+            raise ValueError(
+                f"Duplicate page number: {page_number}."
+            )
+
+        if not isinstance(original_text, str):
+            raise ValueError(
+                f"Original text for page {page_number} must be a string."
+            )
+
+        if "\\x00" in original_text:
+            raise ValueError(
+                f"Page {page_number} contains a null byte. "
+                "Sanitize text during PDF extraction before calculating offsets."
+            )
+
+        page_data[page_number] = {
+            "original_text": original_text,
+            "text_blocks": [],
+            "text_lines": [],
+            "formatted_spans": [],
+            "headings": [],
+        }
+
+    extraction_collections = {
+        "text_blocks": text_blocks,
+        "text_lines": text_lines,
+        "formatted_spans": formatted_spans,
+        "headings": headings,
+    }
+
+    for collection_name, collection in extraction_collections.items():
+        if collection is None:
+            collection = []
+
+        if not isinstance(collection, list):
+            raise ValueError(
+                f"{collection_name} must be a list."
+            )
+
+        for item in collection:
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"Each item in {collection_name} must be a dictionary."
+                )
+
+            page_number = item.get("page_number")
+
+            if (
+                not isinstance(page_number, int)
+                or isinstance(page_number, bool)
+                or page_number <= 0
+            ):
+                raise ValueError(
+                    f"Invalid page number in {collection_name}."
+                )
+
+            if page_number not in page_data:
+                raise ValueError(
+                    f"{collection_name} contains data for page "
+                    f"{page_number}, but that page was not extracted."
+                )
+
+            page_data[page_number][collection_name].append(
+                _remove_null_bytes(item)
+            )
+
+    records = []
+
+    for page_number in sorted(page_data):
+        data = page_data[page_number]
+
+        records.append(
+            DocumentPage(
+                document_id=document_id,
+                page_number=page_number,
+                original_text=data["original_text"],
+                text_blocks=data["text_blocks"],
+                text_lines=data["text_lines"],
+                formatted_spans=data["formatted_spans"],
+                headings=data["headings"],
+            )
+        )
+
+    return records
+
+
+def _prepare_chunks(document_id, chunks, page_text_by_number):
+    """
+    Prepare DocumentChunk records and validate their source provenance.
+
+    Every source span must point to an exact substring in the corresponding
+    stored page text. Section offsets are also checked against chunk content.
+    """
+
+    if not isinstance(chunks, list) or not chunks:
         raise ValueError("Chunks list cannot be empty.")
 
     records = []
@@ -47,11 +209,123 @@ def _prepare_chunks(document_id, chunks):
                 f"Chunk {chunk_index} has empty content."
             )
 
+        # Do not remove null bytes here: doing so could shift the text relative
+        # to source offsets. The extractor must sanitize before offsets exist.
+        if "\\x00" in content:
+            raise ValueError(
+                f"Chunk {chunk_index} contains a null byte. "
+                "Sanitize text during PDF extraction before chunking."
+            )
+
         character_count = chunk.get("character_count")
 
-        if len(content) != character_count:
+        if (
+            not isinstance(character_count, int)
+            or isinstance(character_count, bool)
+            or len(content) != character_count
+        ):
             raise ValueError(
                 f"Character count mismatch for chunk {chunk_index}."
+            )
+
+        chunk_start = chunk.get("content_start")
+        chunk_end = chunk.get("content_end")
+
+        if (
+            not isinstance(chunk_start, int)
+            or isinstance(chunk_start, bool)
+            or not isinstance(chunk_end, int)
+            or isinstance(chunk_end, bool)
+            or chunk_start < 0
+            or chunk_end <= chunk_start
+            or chunk_end - chunk_start != len(content)
+        ):
+            raise ValueError(
+                f"Invalid section content offsets for chunk {chunk_index}."
+            )
+
+        source_spans = chunk.get("source_spans")
+
+        if not isinstance(source_spans, list) or not source_spans:
+            raise ValueError(
+                f"Chunk {chunk_index} is missing source_spans."
+            )
+
+        validated_spans = []
+        source_pages = set()
+
+        for span_index, span in enumerate(source_spans, start=1):
+            if not isinstance(span, dict):
+                raise ValueError(
+                    f"Source span {span_index} in chunk {chunk_index} "
+                    "must be a dictionary."
+                )
+
+            page_number = span.get("page_number")
+            section_start = span.get("section_text_start")
+            section_end = span.get("section_text_end")
+            page_start = span.get("page_text_start")
+            page_end = span.get("page_text_end")
+
+            integer_values = (
+                page_number,
+                section_start,
+                section_end,
+                page_start,
+                page_end,
+            )
+
+            if any(
+                not isinstance(value, int) or isinstance(value, bool)
+                for value in integer_values
+            ):
+                raise ValueError(
+                    f"Source span {span_index} in chunk {chunk_index} "
+                    "has missing or invalid offsets."
+                )
+
+            if (
+                page_number not in page_text_by_number
+                or section_start < chunk_start
+                or section_end > chunk_end
+                or section_end <= section_start
+                or page_start < 0
+                or page_end <= page_start
+                or page_end > len(page_text_by_number[page_number])
+            ):
+                raise ValueError(
+                    f"Source span {span_index} in chunk {chunk_index} "
+                    "has out-of-range provenance."
+                )
+
+            # Confirm the source substring is exactly the matching portion
+            # of this chunk. This catches offset drift and incorrect mappings.
+            chunk_fragment = content[
+                section_start - chunk_start:section_end - chunk_start
+            ]
+            page_fragment = page_text_by_number[page_number][page_start:page_end]
+
+            if page_fragment != chunk_fragment:
+                raise ValueError(
+                    f"Source span {span_index} in chunk {chunk_index} "
+                    "does not match the original page text."
+                )
+
+            source_pages.add(page_number)
+            validated_spans.append(_remove_null_bytes(span))
+
+        if not source_pages:
+            raise ValueError(
+                f"Chunk {chunk_index} has no valid source pages."
+            )
+
+        if (
+            min(source_pages) != chunk.get("page_start")
+            or max(source_pages) != chunk.get("page_end")
+        ):
+            raise ValueError(
+                f"Page range does not match source_spans for chunk "
+                f"{chunk_index}."
             )
 
         records.append(
@@ -65,6 +339,7 @@ def _prepare_chunks(document_id, chunks):
                 page_end=chunk["page_end"],
                 content=content,
                 character_count=character_count,
+                source_spans=validated_spans,
                 embedding=embedding,
             )
         )
@@ -96,7 +371,7 @@ def _prepare_tables(document_id, tables):
         seen_indexes.add(table_index)
 
         # Normalized structured data is preferred.
-        # Fall back to table_data for compatibility with the current extractor.
+        # Fall back to table_data for compatibility.
         table_data = table.get("normalized_table_data")
 
         if table_data is None:
@@ -107,7 +382,7 @@ def _prepare_tables(document_id, tables):
                 f"Table {table_index} must contain structured row data."
             )
 
-        # Preserve the original extracted data separately.
+        # Preserve actual original extraction separately.
         raw_table_data = table.get("raw_table_data")
 
         if raw_table_data is None:
@@ -116,10 +391,9 @@ def _prepare_tables(document_id, tables):
         if raw_table_data is None:
             raw_table_data = table.get("data")
 
-        if raw_table_data is None:
-            raw_table_data = table_data
-
-        if not isinstance(raw_table_data, list):
+        if raw_table_data is not None and not isinstance(
+            raw_table_data, list
+        ):
             raise ValueError(
                 f"Raw table data for table {table_index} must be a list."
             )
@@ -162,13 +436,19 @@ def _prepare_tables(document_id, tables):
                 parent_section_title=table.get("parent_section_title"),
                 page_start=page_start,
                 page_end=page_end,
-                column_headers=table.get("column_headers"),
-                raw_table_data=raw_table_data,
-                table_data=table_data,
-                table_text=table_text,
-                footnotes=table.get("footnotes"),
-                page_fragments=table.get("page_fragments"),
-                coordinates=table.get("coordinates"),
+                column_headers=_remove_null_bytes(
+                    table.get("column_headers")
+                ),
+                raw_table_data=_remove_null_bytes(raw_table_data),
+                table_data=_remove_null_bytes(table_data),
+                table_text=_remove_null_bytes(table_text),
+                footnotes=_remove_null_bytes(table.get("footnotes")),
+                page_fragments=_remove_null_bytes(
+                    table.get("page_fragments")
+                ),
+                coordinates=_remove_null_bytes(
+                    table.get("coordinates")
+                ),
                 embedding=embedding,
             )
         )
@@ -176,31 +456,35 @@ def _prepare_tables(document_id, tables):
     return records
 
 
-def save_document_content(document_id, chunks, tables):
+def save_document_content(
+    document_id,
+    pages,
+    chunks,
+    tables,
+    text_blocks=None,
+    text_lines=None,
+    formatted_spans=None,
+    headings=None,
+):
     """
-    Replace all stored chunks and tables for a document.
+    Replace all stored pages, chunks and tables for a document.
 
-    Both replacements happen in one transaction.
-    If any database operation fails, previous chunks and tables
-    remain unchanged.
+    All three record types are replaced in one transaction.
 
-    Table data:
-        raw_table_data:
-            Original extracted rows, preserved separately.
+    If any database operation fails, previous records remain unchanged.
 
-        table_data:
-            Normalized structured rows when provided.
-            Falls back to table_data for compatibility.
+    Pages:
+        Original PDF page text and associated extraction metadata.
 
-        table_text and embedding:
-            Must be generated upstream from the normalized
-            table representation.
+    Chunks:
+        Text chunks and embeddings used for semantic retrieval.
 
-    Chunks must not be empty.
-    Tables may be empty, which clears previously stored tables.
+    Tables:
+        Structured table data and embeddings used for table retrieval.
 
     Returns:
         {
+            "page_count": int,
             "chunk_count": int,
             "table_count": int
         }
@@ -208,8 +492,29 @@ def save_document_content(document_id, chunks, tables):
 
     document_id = uuid.UUID(str(document_id))
 
-    # Validate and prepare everything before opening the transaction.
-    chunk_records = _prepare_chunks(document_id, chunks)
+    # Prepare and validate everything before opening the transaction.
+    page_records = _prepare_pages(
+        document_id=document_id,
+        pages=pages,
+        text_blocks=text_blocks,
+        text_lines=text_lines,
+        formatted_spans=formatted_spans,
+        headings=headings,
+    )
+
+    # Validate chunk provenance against the exact page text that will be
+    # persisted in DocumentPage.original_text.
+    page_text_by_number = {
+        record.page_number: record.original_text
+        for record in page_records
+    }
+
+    chunk_records = _prepare_chunks(
+        document_id=document_id,
+        chunks=chunks,
+        page_text_by_number=page_text_by_number,
+    )
+
     table_records = _prepare_tables(document_id, tables)
 
     with SessionLocal.begin() as session:
@@ -223,7 +528,13 @@ def save_document_content(document_id, chunks, tables):
                 f"Document not found in database: {document_id}"
             )
 
-        # Delete existing records.
+        # Delete previous extracted content.
+        session.execute(
+            delete(DocumentPage).where(
+                DocumentPage.document_id == document_id
+            )
+        )
+
         session.execute(
             delete(DocumentChunk).where(
                 DocumentChunk.document_id == document_id
@@ -236,11 +547,13 @@ def save_document_content(document_id, chunks, tables):
             )
         )
 
-        # Insert replacement records.
+        # Insert replacement content.
+        session.add_all(page_records)
         session.add_all(chunk_records)
         session.add_all(table_records)
 
     return {
+        "page_count": len(page_records),
         "chunk_count": len(chunk_records),
         "table_count": len(table_records),
     }

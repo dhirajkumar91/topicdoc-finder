@@ -3,7 +3,12 @@ from logging.config import fileConfig
 from alembic import context
 
 from database.base import Base
-from database.models import Document, DocumentChunk, DocumentTable
+from database.models import (
+    Document,
+    DocumentChunk, 
+    DocumentTable,
+    DocumentPage,
+)
 from database.session import DATABASE_URL, engine
 
 

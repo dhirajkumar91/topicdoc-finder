@@ -27,12 +27,12 @@ def process_document(document_id, file_path, progress_callback=None):
 
     Pipeline:
     1. Claim document.
-    2. Extract PDF information, including tables.
+    2. Extract PDF information, including pages and tables.
     3. Split text into sections.
     4. Generate text chunks.
     5. Generate text chunk embeddings.
     6. Generate table embeddings.
-    7. Save chunks and tables in one database transaction.
+    7. Save original pages, chunks and tables in one transaction.
     8. Mark document as completed.
 
     Progress reporting is optional and does not affect
@@ -71,6 +71,7 @@ def process_document(document_id, file_path, progress_callback=None):
                 "document_id": str(document_id),
                 "file_path": str(file_path),
                 "status": "skipped",
+                "page_count": 0,
                 "chunk_count": 0,
                 "table_count": 0,
             }
@@ -85,10 +86,16 @@ def process_document(document_id, file_path, progress_callback=None):
         extracted_data = process_pdf(file_path)
 
         pages = extracted_data["pages"]
-        headings = extracted_data["headings"]
+        text_blocks = extracted_data.get("text_blocks", [])
+        text_lines = extracted_data.get("text_lines", [])
+        formatted_spans = extracted_data.get("formatted_spans", [])
+        headings = extracted_data.get("headings", [])
         tables = extracted_data.get("tables", [])
 
         print(f"Pages extracted: {len(pages)}")
+        print(f"Text blocks extracted: {len(text_blocks)}")
+        print(f"Text lines extracted: {len(text_lines)}")
+        print(f"Formatted spans extracted: {len(formatted_spans)}")
         print(f"Headings detected: {len(headings)}")
         print(f"Tables extracted: {len(tables)}")
 
@@ -100,12 +107,19 @@ def process_document(document_id, file_path, progress_callback=None):
                 f"{len(headings)} headings and "
                 f"{len(tables)} tables"
             ),
+            total_pages=len(pages),
+            total_text_blocks=len(text_blocks),
+            total_text_lines=len(text_lines),
+            total_formatted_spans=len(formatted_spans),
+            total_headings=len(headings),
+            total_tables=len(tables),
         )
 
         # Step 3: Split extracted content into sections.
         sections = split_into_sections(
             pages=pages,
             headings=headings,
+            text_lines=text_lines,
         )
 
         print(f"Sections generated: {len(sections)}")
@@ -121,19 +135,8 @@ def process_document(document_id, file_path, progress_callback=None):
 
         print(f"Chunks generated: {len(chunks)}")
 
-        # Sanitize chunk content before embedding generation.
-        sanitized_chunks = 0
-
-        for chunk in chunks:
-            original_content = chunk["content"]
-            cleaned_content = original_content.replace("\x00", "")
-
-            if cleaned_content != original_content:
-                sanitized_chunks += 1
-                chunk["content"] = cleaned_content
-                chunk["character_count"] = len(cleaned_content)
-
-        print(f"Chunks sanitized: {sanitized_chunks}")
+        # Do not modify chunk text after source offsets are calculated.
+        # The extractor sanitizes canonical page text before creating offsets.
 
         report_progress(
             "Chunk generation",
@@ -251,26 +254,34 @@ def process_document(document_id, file_path, progress_callback=None):
                 f"{len(table_failures)} table failures."
             )
 
-        # Step 7: Save chunks and tables together.
-        # Both record types are replaced in one database transaction.
+        # Step 7: Save pages, chunks and tables together.
+        # All three record types are replaced in one transaction.
         report_progress(
             "Database storage",
             90,
             (
-                f"Saving {len(successful_embeddings)} chunks "
-                f"and {len(embedded_tables)} tables"
+                f"Saving {len(pages)} pages, "
+                f"{len(successful_embeddings)} chunks and "
+                f"{len(embedded_tables)} tables"
             ),
         )
 
         save_result = save_document_content(
             document_id=document_id,
+            pages=pages,
             chunks=successful_embeddings,
             tables=embedded_tables,
+            text_blocks=text_blocks,
+            text_lines=text_lines,
+            formatted_spans=formatted_spans,
+            headings=headings,
         )
 
+        saved_page_count = save_result["page_count"]
         saved_chunk_count = save_result["chunk_count"]
         saved_table_count = save_result["table_count"]
 
+        print(f"Pages saved: {saved_page_count}")
         print(f"Chunks saved: {saved_chunk_count}")
         print(f"Tables saved: {saved_table_count}")
 
@@ -278,9 +289,11 @@ def process_document(document_id, file_path, progress_callback=None):
             "Database storage",
             95,
             (
-                f"Saved {saved_chunk_count} chunks and "
+                f"Saved {saved_page_count} pages, "
+                f"{saved_chunk_count} chunks and "
                 f"{saved_table_count} tables"
             ),
+            page_count=saved_page_count,
             chunk_count=saved_chunk_count,
             table_count=saved_table_count,
         )
@@ -298,9 +311,11 @@ def process_document(document_id, file_path, progress_callback=None):
             "Completed",
             100,
             (
-                f"Successfully processed {saved_chunk_count} chunks "
-                f"and {saved_table_count} tables"
+                f"Successfully processed {saved_page_count} pages, "
+                f"{saved_chunk_count} chunks and "
+                f"{saved_table_count} tables"
             ),
+            page_count=saved_page_count,
             chunk_count=saved_chunk_count,
             table_count=saved_table_count,
         )
@@ -311,6 +326,7 @@ def process_document(document_id, file_path, progress_callback=None):
             "document_id": str(document_id),
             "file_path": str(file_path),
             "status": "completed",
+            "page_count": saved_page_count,
             "chunk_count": saved_chunk_count,
             "table_count": saved_table_count,
             "sections_count": len(sections),

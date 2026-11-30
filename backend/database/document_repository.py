@@ -2,7 +2,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import select, update, or_, and_
+from sqlalchemy import select, update, or_, and_, func
 from sqlalchemy.exc import IntegrityError
 
 from database.models import Document
@@ -424,3 +424,59 @@ def retry_failed_document(document_id):
         )
 
         return result.rowcount == 1
+
+
+
+def prepare_all_documents_for_reprocessing():
+    """
+    Reset all eligible documents so they can be reprocessed.
+
+    Returns:
+        Dictionary containing status and document count.
+    """
+
+    with SessionLocal.begin() as session:
+
+        # Do not reset documents that may currently be processing.
+        processing_count = session.scalar(
+            select(func.count())
+            .select_from(Document)
+            .where(Document.processing_status == "processing")
+        )
+
+        if processing_count:
+            return {
+                "status": "busy",
+                "message": (
+                    f"{processing_count} document(s) are currently "
+                    "processing. Stop or wait for the active job first."
+                ),
+                "total": 0,
+            }
+
+        # Reset pending, completed and failed documents.
+        result = session.execute(
+            update(Document)
+            .where(
+                Document.processing_status.in_([
+                    "pending",
+                    "completed",
+                    "failed",
+                ])
+            )
+            .values(
+                processing_status="pending",
+                processing_started_at=None,
+                processed_at=None,
+                processing_error=None,
+                chunk_count=0,
+            )
+        )
+
+        total = result.rowcount or 0
+
+        return {
+            "status": "ready",
+            "message": "Documents prepared for reprocessing.",
+            "total": total,
+        }
