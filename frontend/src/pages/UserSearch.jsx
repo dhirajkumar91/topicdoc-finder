@@ -9,6 +9,7 @@ import {
   ExternalLink,
 } from 'lucide-react'
 import { searchKnowledgeBase } from '../services/searchService'
+import { getTableDetails } from '../services/tableDetailsService'
 
 function formatScore(score) {
   if (typeof score !== 'number') return 'N/A'
@@ -622,6 +623,9 @@ export default function UserSearch() {
 
   const [expandedPapers, setExpandedPapers] = useState({})
   const [expandedTables, setExpandedTables] = useState({})
+  const [tableDetails, setTableDetails] = useState({})
+  const [tableDetailsLoading, setTableDetailsLoading] = useState({})
+  const [tableDetailsErrors, setTableDetailsErrors] = useState({})
   const [expandedPassages, setExpandedPassages] = useState({})
 
   const handleSearch = async (e) => {
@@ -640,6 +644,9 @@ export default function UserSearch() {
 
     setExpandedPapers({})
     setExpandedTables({})
+    setTableDetails({})
+    setTableDetailsLoading({})
+    setTableDetailsErrors({})
     setExpandedPassages({})
 
     try {
@@ -665,11 +672,48 @@ export default function UserSearch() {
     }))
   }
 
+  const loadTableDetails = async (tableId) => {
+    if (tableDetails[tableId] || tableDetailsLoading[tableId]) return
+
+    setTableDetailsLoading((prev) => ({
+      ...prev,
+      [tableId]: true,
+    }))
+    setTableDetailsErrors((prev) => ({
+      ...prev,
+      [tableId]: '',
+    }))
+
+    try {
+      const details = await getTableDetails(tableId)
+      setTableDetails((prev) => ({
+        ...prev,
+        [tableId]: details,
+      }))
+    } catch (err) {
+      setTableDetailsErrors((prev) => ({
+        ...prev,
+        [tableId]: err.message || 'Unable to load table details.',
+      }))
+    } finally {
+      setTableDetailsLoading((prev) => ({
+        ...prev,
+        [tableId]: false,
+      }))
+    }
+  }
+
   const toggleTable = (tableId) => {
+    const willExpand = !expandedTables[tableId]
+
     setExpandedTables((prev) => ({
       ...prev,
-      [tableId]: !prev[tableId],
+      [tableId]: willExpand,
     }))
+
+    if (willExpand) {
+      loadTableDetails(tableId)
+    }
   }
 
   const togglePassage = (passageKey) => {
@@ -768,9 +812,18 @@ export default function UserSearch() {
               )
               // Keep passage text exactly as returned from the original PDF.
               // Tables are rendered separately below; do not edit passage evidence.
-              const passages = (paper.relevant_passages || []).filter(
-                (passage) => typeof passage.content === 'string' && passage.content.length > 0
-              )
+              const passages = (paper.relevant_passages || []).filter((passage) => {
+                const hasBlocks = Array.isArray(passage.blocks) &&
+                  passage.blocks.some((block) =>
+                    block && typeof block.text === 'string' && block.text.trim()
+                  )
+
+                // New compact responses use structured blocks. Keep content as a
+                // fallback for legacy passages that do not have structured blocks.
+                return hasBlocks || (
+                  typeof passage.content === 'string' && passage.content.length > 0
+                )
+              })
 
               const passageCount = passages.length
 
@@ -1004,15 +1057,6 @@ export default function UserSearch() {
                                             <TablePreview table={table} />
                                           </div>
 
-                                          {Array.isArray(table.footnotes) && table.footnotes.length > 0 && (
-                                            <div className="mt-3 text-xs text-slate-500">
-                                              <strong>Footnotes:</strong>{' '}
-                                              {table.footnotes.map((note) =>
-                                                typeof note === 'object' ? JSON.stringify(note) : String(note)
-                                              ).join(' | ')}
-                                            </div>
-                                          )}
-
                                           <button
                                             type="button"
                                             onClick={() => toggleTable(tableId)}
@@ -1034,35 +1078,87 @@ export default function UserSearch() {
 
                                         {isTableExpanded && (
                                           <div className="border-t border-slate-100 bg-slate-50 p-5 space-y-4">
-                                            {table.table_text && (
-                                              <div>
-                                                <h6 className="text-sm font-semibold text-slate-800 mb-2">
-                                                  Searchable table text
-                                                </h6>
-                                                <p className="bg-white border border-slate-200 rounded-xl p-4 text-sm text-slate-600 whitespace-pre-wrap leading-6">
-                                                  {table.table_text}
-                                                </p>
+                                            {tableDetailsLoading[tableId] ? (
+                                              <div className="flex items-center gap-2 text-sm text-slate-500">
+                                                <Loader2 size={16} className="animate-spin" />
+                                                Loading extraction details...
                                               </div>
-                                            )}
-
-                                            <div>
-                                              <div className="flex items-center gap-2 mb-3">
-                                                <Database size={17} className="text-purple-600" />
-                                                <h6 className="text-sm font-semibold text-slate-800">
-                                                  Raw extracted data
-                                                </h6>
-                                              </div>
-
-                                              {table.raw_table_data != null ? (
-                                                <pre className="bg-slate-900 text-slate-100 rounded-xl p-4 text-xs leading-6 overflow-x-auto max-h-96 overflow-y-auto">
-                                                  {JSON.stringify(table.raw_table_data, null, 2)}
-                                                </pre>
-                                              ) : (
-                                                <p className="text-sm text-slate-500 bg-white border border-slate-200 rounded-xl p-4">
-                                                  Original raw extraction data is not available for this table.
+                                            ) : tableDetailsErrors[tableId] ? (
+                                              <div className="space-y-3">
+                                                <p className="text-sm text-red-600">
+                                                  {tableDetailsErrors[tableId]}
                                                 </p>
-                                              )}
-                                            </div>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => loadTableDetails(tableId)}
+                                                  className="text-sm font-medium text-indigo-600 hover:text-indigo-800"
+                                                >
+                                                  Retry loading details
+                                                </button>
+                                              </div>
+                                            ) : tableDetails[tableId] ? (
+                                              <>
+                                                {tableDetails[tableId].table_text && (
+                                                  <div>
+                                                    <h6 className="text-sm font-semibold text-slate-800 mb-2">
+                                                      Searchable table text
+                                                    </h6>
+                                                    <p className="bg-white border border-slate-200 rounded-xl p-4 text-sm text-slate-600 whitespace-pre-wrap leading-6">
+                                                      {tableDetails[tableId].table_text}
+                                                    </p>
+                                                  </div>
+                                                )}
+
+                                                <div>
+                                                  <div className="flex items-center gap-2 mb-3">
+                                                    <Database size={17} className="text-purple-600" />
+                                                    <h6 className="text-sm font-semibold text-slate-800">
+                                                      Raw extracted data
+                                                    </h6>
+                                                  </div>
+                                                  {tableDetails[tableId].raw_table_data != null ? (
+                                                    <pre className="bg-slate-900 text-slate-100 rounded-xl p-4 text-xs leading-6 overflow-x-auto max-h-96 overflow-y-auto">
+                                                      {JSON.stringify(tableDetails[tableId].raw_table_data, null, 2)}
+                                                    </pre>
+                                                  ) : (
+                                                    <p className="text-sm text-slate-500 bg-white border border-slate-200 rounded-xl p-4">
+                                                      Original raw extraction data is not available for this table.
+                                                    </p>
+                                                  )}
+                                                </div>
+
+                                                {Array.isArray(tableDetails[tableId].footnotes) &&
+                                                  tableDetails[tableId].footnotes.length > 0 && (
+                                                    <div>
+                                                      <h6 className="text-sm font-semibold text-slate-800 mb-2">
+                                                        Footnotes
+                                                      </h6>
+                                                      <p className="bg-white border border-slate-200 rounded-xl p-4 text-xs text-slate-600 whitespace-pre-wrap">
+                                                        {tableDetails[tableId].footnotes.map((note) =>
+                                                          typeof note === 'object'
+                                                            ? JSON.stringify(note)
+                                                            : String(note)
+                                                        ).join(' | ')}
+                                                      </p>
+                                                    </div>
+                                                  )}
+
+                                                {(tableDetails[tableId].page_fragments ||
+                                                  tableDetails[tableId].coordinates) && (
+                                                    <div>
+                                                      <h6 className="text-sm font-semibold text-slate-800 mb-2">
+                                                        Source location and layout
+                                                      </h6>
+                                                      <pre className="bg-white border border-slate-200 rounded-xl p-4 text-xs leading-5 overflow-x-auto max-h-72">
+                                                        {JSON.stringify({
+                                                          page_fragments: tableDetails[tableId].page_fragments,
+                                                          coordinates: tableDetails[tableId].coordinates,
+                                                        }, null, 2)}
+                                                      </pre>
+                                                    </div>
+                                                  )}
+                                              </>
+                                            ) : null}
                                           </div>
                                         )}
                                       </article>

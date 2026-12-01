@@ -1,8 +1,8 @@
-
 import uuid
 
 from sqlalchemy import (
     CheckConstraint,
+    Computed,
     DateTime,
     ForeignKey,
     Index,
@@ -11,7 +11,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy.dialects.postgresql import TSVECTOR, UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from pgvector.sqlalchemy import Vector
@@ -55,6 +55,11 @@ class DocumentChunk(Base):
             postgresql_ops={
                 "embedding": "vector_cosine_ops",
             },
+        ),
+        Index(
+            "ix_document_chunks_search_vector",
+            "search_vector",
+            postgresql_using="gin",
         ),
     )
 
@@ -111,12 +116,23 @@ class DocumentChunk(Base):
     )
 
     # Exact source locations of the text represented by this chunk.
-    # Each entry identifies a portion of the original PDF page text.
     source_spans: Mapped[list] = mapped_column(
         JSONB,
         nullable=False,
         default=list,
         server_default="[]",
+    )
+
+    # Automatically maintained from chunk content and section headings.
+    search_vector: Mapped[str] = mapped_column(
+        TSVECTOR,
+        Computed(
+            "to_tsvector('english'::regconfig, "
+            "coalesce(content, '') || ' ' || "
+            "coalesce(section_title, '') || ' ' || "
+            "coalesce(parent_section_title, ''))",
+            persisted=True,
+        ),
     )
 
     embedding: Mapped[list[float]] = mapped_column(

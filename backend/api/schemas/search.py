@@ -16,7 +16,7 @@ class SearchRequest(BaseModel):
 
 
 class PassageBlock(BaseModel):
-    """A display-oriented passage block linked to its original PDF offsets."""
+    """A display-oriented passage block linked to original PDF offsets."""
 
     type: str = Field(
         description="Block type: heading, paragraph, list_item, or metadata."
@@ -44,11 +44,17 @@ class RelevantPassage(BaseModel):
     source_precision: str | None = None
     source_spans: list[dict] = Field(default_factory=list)
 
-    # Structured display blocks; content remains the exact original PDF text.
     blocks: list[PassageBlock] = Field(default_factory=list)
 
-    content: str
-    similarity_score: float
+    similarity_score: float | None = None
+    hybrid_score: float | None = None
+    relevance_score: float | None = None
+    hybrid_rank: int | None = None
+    semantic_rank: int | None = None
+    lexical_rank: int | None = None
+
+    # Optional for compact responses; blocks are the primary display content.
+    content: str | None = None
 
 
 class RelevantTable(BaseModel):
@@ -71,7 +77,7 @@ class RelevantTable(BaseModel):
     column_headers: list | None = None
     table_data: list
     raw_table_data: list | None = None
-    table_text: str
+    table_text: str | None = None
     footnotes: list | None = None
 
     page_fragments: list | None = None
@@ -89,10 +95,19 @@ class ResearchPaperResult(BaseModel):
     source_name: str | None = None
     source_url: str | None = None
     pdf_url: str | None = None
-    file_path: str | None = None
-    similarity_score: float
+
+    # Deliberately excludes server-local file_path.
+    similarity_score: float | None = None
+    hybrid_score: float | None = None
+    relevance_score: float | None = None
+    hybrid_rank: int | None = None
+    semantic_rank: int | None = None
+    lexical_rank: int | None = None
+
     retrieved_chunk_count: int
     relevant_passages: list[RelevantPassage]
+
+    # Kept as an empty compatibility field; tables are returned at the response root.
     relevant_tables: list[RelevantTable] = Field(default_factory=list)
 
 

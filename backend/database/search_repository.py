@@ -1,7 +1,7 @@
-
 import math
+import re
 
-from sqlalchemy import select, or_, and_
+from sqlalchemy import and_, func, or_, select
 
 from database.models import (
     Document,
@@ -27,14 +27,11 @@ def validate_query_embedding(query_embedding):
     """
 
     if not isinstance(query_embedding, (list, tuple)):
-        raise TypeError(
-            "Query embedding must be a list or tuple."
-        )
+        raise TypeError("Query embedding must be a list or tuple.")
 
     if len(query_embedding) != EMBEDDING_DIMENSION:
         raise ValueError(
-            f"Query embedding must contain "
-            f"{EMBEDDING_DIMENSION} dimensions."
+            f"Query embedding must contain {EMBEDDING_DIMENSION} dimensions."
         )
 
     if not all(
@@ -43,73 +40,120 @@ def validate_query_embedding(query_embedding):
         and math.isfinite(value)
         for value in query_embedding
     ):
-        raise ValueError(
-            "Query embedding must contain only finite numbers."
-        )
+        raise ValueError("Query embedding must contain only finite numbers.")
 
     return [float(value) for value in query_embedding]
 
 
-def semantic_search(
-    query_embedding,
-    limit=10,
-):
+def normalize_lexical_query(query):
+    """
+    Normalize common separators before PostgreSQL full-text parsing.
+
+    For example, COVID-19 becomes COVID 19 so hyphenated terms can be
+    matched consistently against PostgreSQL's parsed tsvector tokens.
+    """
+
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("Search query cannot be empty.")
+
+    normalized = re.sub(r"[-_/]+", " ", query.strip())
+    normalized = re.sub(r"\s+", " ", normalized)
+
+    return normalized
+
+
+def _chunk_result_mapping(result_data, *, distance=None, lexical_score=None):
+    """Convert a selected chunk row into the common repository result shape."""
+
+    item = {
+        "chunk_id": result_data["chunk_id"],
+        "document_id": result_data["document_id"],
+        "chunk_index": result_data["chunk_index"],
+        "section_chunk_index": result_data["section_chunk_index"],
+        "section_title": result_data["section_title"],
+        "parent_section_title": result_data["parent_section_title"],
+        "page_start": result_data["page_start"],
+        "page_end": result_data["page_end"],
+        "content": result_data["content"],
+        "character_count": result_data["character_count"],
+        "source_spans": result_data["source_spans"],
+
+        # Document metadata
+        "title": result_data["title"],
+        "abstract": result_data["abstract"],
+        "authors": result_data["authors"],
+        "published_date": result_data["published_date"],
+        "source_name": result_data["source_name"],
+        "source_url": result_data["source_url"],
+        "pdf_url": result_data["pdf_url"],
+        "file_path": result_data["file_path"],
+        "original_filename": result_data["original_filename"],
+    }
+
+    if distance is not None:
+        cosine_distance = float(distance)
+        item["cosine_distance"] = cosine_distance
+        item["similarity_score"] = 1.0 - cosine_distance
+
+    if lexical_score is not None:
+        item["lexical_score"] = float(lexical_score)
+
+    return item
+
+
+def _chunk_document_columns():
+    """Columns shared by semantic and lexical chunk retrieval."""
+
+    return (
+        DocumentChunk.id.label("chunk_id"),
+        DocumentChunk.document_id,
+        DocumentChunk.chunk_index,
+        DocumentChunk.section_chunk_index,
+        DocumentChunk.section_title,
+        DocumentChunk.parent_section_title,
+        DocumentChunk.page_start,
+        DocumentChunk.page_end,
+        DocumentChunk.content,
+        DocumentChunk.character_count,
+        DocumentChunk.source_spans,
+        Document.title,
+        Document.abstract,
+        Document.authors,
+        Document.published_date,
+        Document.source_name,
+        Document.source_url,
+        Document.pdf_url,
+        Document.file_path,
+        Document.original_filename,
+    )
+
+
+def semantic_search(query_embedding, limit=10):
     """
     Retrieve the most semantically relevant document chunks.
 
-    Args:
-        query_embedding: 768-dimensional query embedding.
-        limit: Maximum number of chunks to retrieve.
-
-    Returns:
-        List of dictionaries containing relevant chunks
-        and document metadata.
+    Semantic candidates are ranked by pgvector cosine distance.
     """
 
-    # Validate and normalize the query embedding.
     query_embedding = validate_query_embedding(query_embedding)
 
     if limit <= 0:
-        raise ValueError(
-            "Search limit must be greater than 0."
-        )
+        raise ValueError("Search limit must be greater than 0.")
 
-    # Calculate cosine distance between query and stored embeddings.
     distance = DocumentChunk.embedding.cosine_distance(
         query_embedding
     ).label("distance")
 
     statement = (
         select(
-            DocumentChunk.id.label("chunk_id"),
-            DocumentChunk.document_id,
-            DocumentChunk.chunk_index,
-            DocumentChunk.section_chunk_index,
-            DocumentChunk.section_title,
-            DocumentChunk.parent_section_title,
-            DocumentChunk.page_start,
-            DocumentChunk.page_end,
-            DocumentChunk.content,
-            DocumentChunk.character_count,
-            DocumentChunk.source_spans,
-            Document.title,
-            Document.abstract,
-            Document.authors,
-            Document.published_date,
-            Document.source_name,
-            Document.source_url,
-            Document.pdf_url,
-            Document.file_path,
-            Document.original_filename,
+            *_chunk_document_columns(),
             distance,
         )
         .join(
             Document,
             Document.id == DocumentChunk.document_id,
         )
-        .where(
-            Document.processing_status == "completed"
-        )
+        .where(Document.processing_status == "completed")
         .order_by(distance.asc())
         .limit(limit)
     )
@@ -117,62 +161,102 @@ def semantic_search(
     with SessionLocal() as session:
         results = session.execute(statement).all()
 
-    # Convert database results into dictionaries.
     search_results = []
 
     for result in results:
         result_data = result._mapping
-
-        cosine_distance = float(result_data["distance"])
-
         search_results.append(
-            {
-                "chunk_id": result_data["chunk_id"],
-                "document_id": result_data["document_id"],
-                "chunk_index": result_data["chunk_index"],
-                "section_chunk_index": result_data[
-                    "section_chunk_index"
-                ],
-                "section_title": result_data["section_title"],
-                "parent_section_title": result_data[
-                    "parent_section_title"
-                ],
-                "page_start": result_data["page_start"],
-                "page_end": result_data["page_end"],
-                "content": result_data["content"],
-                "character_count": result_data[
-                    "character_count"
-                ],
-                "source_spans": result_data["source_spans"],
-
-                # Document metadata
-                "title": result_data["title"],
-                "abstract": result_data["abstract"],
-                "authors": result_data["authors"],
-                "published_date": result_data[
-                    "published_date"
-                ],
-                "source_name": result_data["source_name"],
-                "source_url": result_data["source_url"],
-                "pdf_url": result_data["pdf_url"],
-                "file_path": result_data["file_path"],
-                "original_filename": result_data[
-                    "original_filename"
-                ],
-
-                # Relevance information
-                "cosine_distance": cosine_distance,
-                "similarity_score": 1.0 - cosine_distance,
-            }
+            _chunk_result_mapping(
+                result_data,
+                distance=result_data["distance"],
+            )
         )
 
     return search_results
 
 
-def semantic_table_search(
-    query_embedding,
-    limit=10,
-):
+def lexical_search(query, limit=50):
+    """
+    Retrieve document chunks using PostgreSQL full-text search.
+
+    Matching considers:
+      - chunk content
+      - section title
+      - parent section title
+      - document title
+      - document abstract
+
+    The generated tsvector columns and their GIN indexes are maintained
+    by PostgreSQL. This function does not generate or modify embeddings.
+
+    Returns the same core chunk metadata as semantic_search(), with an
+    additional lexical_score field.
+    """
+
+    if limit <= 0:
+        raise ValueError("Search limit must be greater than 0.")
+
+    normalized_query = normalize_lexical_query(query)
+
+    # websearch_to_tsquery supports natural search syntax and safely handles
+    # ordinary user input without requiring users to know tsquery operators.
+    tsquery = func.websearch_to_tsquery("english", normalized_query)
+
+    chunk_match = DocumentChunk.search_vector.op("@@")(tsquery)
+    document_match = Document.search_vector.op("@@")(tsquery)
+
+    chunk_rank = func.ts_rank_cd(
+        DocumentChunk.search_vector,
+        tsquery,
+    )
+
+    document_rank = func.ts_rank_cd(
+        Document.search_vector,
+        tsquery,
+    )
+
+    # A title/abstract match contributes to lexical relevance, but a direct
+    # passage match receives additional weight because it is evidence at the
+    # passage level.
+    combined_lexical_score = (
+        chunk_rank + (document_rank * 1.5)
+    ).label("lexical_score")
+
+    statement = (
+        select(
+            *_chunk_document_columns(),
+            combined_lexical_score,
+        )
+        .join(
+            Document,
+            Document.id == DocumentChunk.document_id,
+        )
+        .where(
+            Document.processing_status == "completed",
+            or_(chunk_match, document_match),
+        )
+        .order_by(combined_lexical_score.desc())
+        .limit(limit)
+    )
+
+    with SessionLocal() as session:
+        results = session.execute(statement).all()
+
+    search_results = []
+
+    for result in results:
+        result_data = result._mapping
+        search_results.append(
+            _chunk_result_mapping(
+                result_data,
+                lexical_score=result_data["lexical_score"],
+            )
+        )
+
+    return search_results
+
+
+def semantic_table_search(query_embedding, limit=10):
     """
     Retrieve semantically relevant tables from completed documents.
 
@@ -180,15 +264,11 @@ def semantic_table_search(
     coordinates, and document metadata.
     """
 
-    # Validate and normalize the query embedding.
     query_embedding = validate_query_embedding(query_embedding)
 
     if limit <= 0:
-        raise ValueError(
-            "Search limit must be greater than 0."
-        )
+        raise ValueError("Search limit must be greater than 0.")
 
-    # Calculate cosine distance between query and stored embeddings.
     distance = DocumentTable.embedding.cosine_distance(
         query_embedding
     ).label("distance")
@@ -226,9 +306,7 @@ def semantic_table_search(
             Document,
             Document.id == DocumentTable.document_id,
         )
-        .where(
-            Document.processing_status == "completed"
-        )
+        .where(Document.processing_status == "completed")
         .order_by(distance.asc())
         .limit(limit)
     )
@@ -240,7 +318,6 @@ def semantic_table_search(
 
     for result in results:
         result_data = result._mapping
-
         cosine_distance = float(result_data["distance"])
 
         search_results.append(
@@ -251,9 +328,7 @@ def semantic_table_search(
                 "table_number": result_data["table_number"],
                 "table_title": result_data["table_title"],
                 "section_title": result_data["section_title"],
-                "parent_section_title": result_data[
-                    "parent_section_title"
-                ],
+                "parent_section_title": result_data["parent_section_title"],
                 "page_start": result_data["page_start"],
                 "page_end": result_data["page_end"],
                 "column_headers": result_data["column_headers"],
@@ -273,9 +348,7 @@ def semantic_table_search(
                 "source_url": result_data["source_url"],
                 "pdf_url": result_data["pdf_url"],
                 "file_path": result_data["file_path"],
-                "original_filename": result_data[
-                    "original_filename"
-                ],
+                "original_filename": result_data["original_filename"],
 
                 # Relevance information
                 "cosine_distance": cosine_distance,
@@ -286,28 +359,17 @@ def semantic_table_search(
     return search_results
 
 
-
 def get_original_pages_for_chunks(chunks):
     """
-    Retrieve original PDF page content for semantically
-    matched chunks.
+    Retrieve original PDF page content for matched chunks.
 
-    Chunks are used only to identify relevant documents
-    and page ranges.
-
-    The returned passage content comes from DocumentPage.original_text.
-
-    Args:
-        chunks: List of semantic chunk search results.
-
-    Returns:
-        Dictionary keyed by (document_id, page_number).
+    Chunks identify relevant documents and page ranges. Displayed passage
+    content continues to come from DocumentPage.original_text.
     """
 
     if not chunks:
         return {}
 
-    # Build page-range conditions from matched chunks.
     conditions = []
 
     for chunk in chunks:
@@ -339,7 +401,6 @@ def get_original_pages_for_chunks(chunks):
     with SessionLocal() as session:
         results = session.execute(statement).all()
 
-    # Create a lookup for quick access by document and page.
     original_pages = {}
 
     for result in results:

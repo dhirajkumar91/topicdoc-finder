@@ -395,6 +395,36 @@ def _build_passage_blocks(content, source_start=0):
     return blocks
 
 
+def _chunk_rank_score(chunk):
+    """
+    Return the score used to order hybrid-retrieved chunks.
+
+    RRF hybrid_score is preferred because it combines semantic and lexical
+    rankings. Fallbacks preserve compatibility with older semantic-only
+    results and legacy chunks.
+    """
+
+    for field in ("hybrid_score", "relevance_score", "similarity_score"):
+        value = chunk.get(field)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+
+    return 0.0
+
+
+def _passage_ranking_fields(chunk):
+    """Return ranking metadata while keeping cosine similarity distinct."""
+
+    return {
+        "similarity_score": chunk.get("similarity_score"),
+        "hybrid_score": chunk.get("hybrid_score"),
+        "relevance_score": chunk.get("relevance_score"),
+        "hybrid_rank": chunk.get("hybrid_rank"),
+        "semantic_rank": chunk.get("semantic_rank"),
+        "lexical_rank": chunk.get("lexical_rank"),
+    }
+
+
 def get_original_passages(chunks, original_pages, document_tables=None):
     """Return original PDF passages while excluding separately displayed tables.
 
@@ -452,7 +482,8 @@ def get_original_passages(chunks, original_pages, document_tables=None):
                         "source_end": len(page_content),
                         "source_precision": "page",
                         "source_spans": [],
-                        "similarity_score": chunk["similarity_score"],
+                        "similarity_score": chunk.get("similarity_score"),
+                        **_passage_ranking_fields(chunk),
                         "section_title": chunk.get("section_title"),
                         "parent_section_title": chunk.get(
                             "parent_section_title"
@@ -469,8 +500,8 @@ def get_original_passages(chunks, original_pages, document_tables=None):
 
                     if (
                         existing is None
-                        or passage["similarity_score"]
-                        > existing["similarity_score"]
+                        or _chunk_rank_score(chunk)
+                        > _chunk_rank_score(existing)
                     ):
                         passages_by_source[source_key] = passage
 
@@ -561,7 +592,8 @@ def get_original_passages(chunks, original_pages, document_tables=None):
                     "source_end": visible_end,
                     "source_precision": "exact",
                     "source_spans": passage_source_spans,
-                    "similarity_score": chunk["similarity_score"],
+                    "similarity_score": chunk.get("similarity_score"),
+                    **_passage_ranking_fields(chunk),
                     "section_title": chunk.get("section_title"),
                     "parent_section_title": chunk.get(
                         "parent_section_title"
@@ -578,14 +610,20 @@ def get_original_passages(chunks, original_pages, document_tables=None):
 
                 if (
                     existing is None
-                    or passage["similarity_score"]
-                    > existing["similarity_score"]
+                    or _chunk_rank_score(chunk)
+                    > _chunk_rank_score(existing)
                 ):
                     passages_by_source[source_key] = passage
 
     return sorted(
         passages_by_source.values(),
-        key=lambda passage: passage["similarity_score"],
+        key=lambda passage: (
+            passage.get("hybrid_score")
+            if passage.get("hybrid_score") is not None
+            else passage.get("relevance_score")
+            if passage.get("relevance_score") is not None
+            else passage.get("similarity_score") or 0.0
+        ),
         reverse=True,
     )
 
@@ -662,7 +700,7 @@ def search_research_papers(
 
     for document_id, chunks in grouped_documents.items():
         chunks.sort(
-            key=lambda chunk: chunk["similarity_score"],
+            key=_chunk_rank_score,
             reverse=True,
         )
 
@@ -695,7 +733,17 @@ def search_research_papers(
             "source_url": best_chunk.get("source_url"),
             "pdf_url": best_chunk.get("pdf_url"),
             "file_path": best_chunk.get("file_path"),
-            "similarity_score": best_chunk["similarity_score"],
+            # Keep the legacy similarity field for API compatibility. For a
+            # lexical-only match, fall back to the normalized hybrid score.
+            "similarity_score": best_chunk.get(
+                "similarity_score",
+                best_chunk.get("relevance_score", 0.0),
+            ),
+            "hybrid_score": best_chunk.get("hybrid_score", 0.0),
+            "relevance_score": best_chunk.get("relevance_score"),
+            "hybrid_rank": best_chunk.get("hybrid_rank"),
+            "semantic_rank": best_chunk.get("semantic_rank"),
+            "lexical_rank": best_chunk.get("lexical_rank"),
             "retrieved_chunk_count": len(chunks),
             "relevant_passages": original_passages[
                 :passages_per_document
@@ -707,9 +755,16 @@ def search_research_papers(
 
         document_results.append(document_result)
 
-    # Preserve existing document ranking behavior.
+    # Rank documents using the best hybrid-ranked passage, not the
+    # original cosine score alone.
     document_results.sort(
-        key=lambda document: document["similarity_score"],
+        key=lambda document: (
+            document.get("hybrid_score")
+            if document.get("hybrid_score") is not None
+            else document.get("relevance_score")
+            if document.get("relevance_score") is not None
+            else document.get("similarity_score") or 0.0
+        ),
         reverse=True,
     )
 

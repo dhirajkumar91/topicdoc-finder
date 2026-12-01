@@ -3,14 +3,16 @@ import uuid
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    Computed,
     Date,
     DateTime,
+    Index,
     Integer,
     String,
     Text,
     func,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database.base import Base
@@ -29,6 +31,11 @@ class Document(Base):
             "chunk_count >= 0",
             name="ck_documents_chunk_count",
         ),
+        Index(
+            "ix_documents_search_vector",
+            "search_vector",
+            postgresql_using="gin",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -39,6 +46,16 @@ class Document(Base):
 
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     abstract: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Automatically maintained by PostgreSQL whenever title or abstract changes.
+    search_vector: Mapped[str] = mapped_column(
+        TSVECTOR,
+        Computed(
+            "to_tsvector('english'::regconfig, "
+            "coalesce(title, '') || ' ' || coalesce(abstract, ''))",
+            persisted=True,
+        ),
+    )
 
     authors: Mapped[list[str] | None] = mapped_column(
         ARRAY(Text),

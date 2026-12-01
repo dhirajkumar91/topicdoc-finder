@@ -7,6 +7,7 @@ from api.routes.discovery import router as discovery_router
 from api.routes.documents import router as documents_router
 from api.routes.downloads import router as downloads_router
 from api.routes.processing import router as processing_router
+from api.routes.table_details import router as table_details_router
 
 
 app = FastAPI(
@@ -66,6 +67,12 @@ app.include_router(
     processing_router,
     prefix="/api/processing",
     tags=["Document Processing"],
+)
+
+app.include_router(
+    table_details_router,
+    prefix="/api/tables",
+    tags=["Table Details"],
 )
 
 
