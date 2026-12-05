@@ -92,6 +92,67 @@ def reciprocal_rank_fusion(
     return ranked_results[:limit]
 
 
+def diversify_chunks_by_document(
+    chunks,
+    limit=50,
+    max_per_document=3,
+):
+    """
+    Select high-ranked chunks while preventing one document from
+    dominating the candidate pool.
+
+    Chunks are grouped by document, then selected round-robin:
+    first the best chunk from each document, then the second-best,
+    and so on. The original ranking order within each document is
+    preserved.
+
+    Chunks without a document_id are retained as individual candidates
+    rather than silently discarded.
+    """
+
+    if not chunks or limit <= 0 or max_per_document <= 0:
+        return []
+
+    document_buckets = {}
+
+    for index, chunk in enumerate(chunks):
+        document_id = chunk.get("document_id")
+
+        # A chunk should normally have a document_id. If it does not,
+        # treat it as its own group so that it is not lost.
+        bucket_key = (
+            ("document", str(document_id))
+            if document_id is not None
+            else ("unknown", index)
+        )
+
+        document_buckets.setdefault(bucket_key, []).append(chunk)
+
+    diversified = []
+    round_index = 0
+
+    while len(diversified) < limit:
+        added_in_round = False
+
+        for document_chunks in document_buckets.values():
+            if round_index < min(
+                len(document_chunks),
+                max_per_document,
+            ):
+                diversified.append(document_chunks[round_index])
+                added_in_round = True
+
+                if len(diversified) >= limit:
+                    break
+
+        if not added_in_round:
+            break
+
+        round_index += 1
+
+    return diversified
+
+
 def search_documents(
     query,
     limit=10,
@@ -141,17 +202,29 @@ def search_document_content(
     chunk_limit=50,
     table_limit=50,
     candidate_limit=None,
+    max_chunks_per_document=3,
 ):
     """
     Perform hybrid retrieval across text chunks and semantic table search.
 
     Text chunks:
-        semantic search + PostgreSQL lexical search + RRF.
+        semantic search + PostgreSQL lexical search + RRF,
+        followed by document-level candidate diversification.
 
     Tables:
-        Existing semantic table search, unchanged for this implementation.
+        Existing semantic table search, unchanged.
 
     A single query embedding is reused for semantic chunk and table search.
+
+    Args:
+        query: User's search query.
+        chunk_limit: Maximum number of diversified chunk candidates returned.
+        table_limit: Maximum number of semantic table candidates returned.
+        candidate_limit: Number of candidates requested from each retrieval
+            method and maximum number of fused candidates considered before
+            diversification.
+        max_chunks_per_document: Maximum number of chunks selected from
+            any one document.
 
     Returns:
         {
@@ -168,6 +241,11 @@ def search_document_content(
 
     if table_limit <= 0:
         raise ValueError("Table limit must be greater than 0.")
+
+    if max_chunks_per_document <= 0:
+        raise ValueError(
+            "Maximum chunks per document must be greater than 0."
+        )
 
     if candidate_limit is None:
         candidate_limit = max(chunk_limit * 5, 50)
@@ -190,11 +268,21 @@ def search_document_content(
         limit=candidate_limit,
     )
 
-    # Fuse semantic and lexical rankings without mixing their raw scores.
-    chunk_results = reciprocal_rank_fusion(
+    # Fuse the full candidate pool first. Do not truncate to chunk_limit
+    # here, because that would prevent lower-ranked documents from entering
+    # the diversified pool.
+    fused_chunk_results = reciprocal_rank_fusion(
         semantic_results=semantic_chunk_results,
         lexical_results=lexical_chunk_results,
+        limit=candidate_limit,
+    )
+
+    # Select chunks round-robin across documents while retaining the
+    # original RRF ranking metadata and scores on each selected chunk.
+    chunk_results = diversify_chunks_by_document(
+        chunks=fused_chunk_results,
         limit=chunk_limit,
+        max_per_document=max_chunks_per_document,
     )
 
     # Preserve the existing semantic table retrieval pipeline.

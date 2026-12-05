@@ -5,6 +5,11 @@ import statistics
 
 from copy import deepcopy
 
+from pdf_processing.heading_utils import (
+    normalize_section_heading,
+    is_reference_heading,
+)
+
 
 
 def _validate_pdf_path(file_path):
@@ -151,7 +156,10 @@ def _extract_source_aware_page(page, page_number):
         numbered_pattern = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z]")
         special = {"abstract", "acknowledgements", "acknowledgments", "references", "bibliography"}
         abstract_index = next(
-            (i for i, item in enumerate(lines) if item["text"].strip().lower() == "abstract"),
+            (
+                i for i, item in enumerate(lines)
+                if normalize_section_heading(item["text"]) == "abstract"
+            ),
             None,
         )
         start_index = abstract_index if abstract_index is not None else 0
@@ -159,7 +167,7 @@ def _extract_source_aware_page(page, page_number):
 
         for item in lines[start_index:]:
             text = item["text"].strip()
-            normalized = text.lower()
+            normalized = normalize_section_heading(text)
             if inside_references:
                 continue
             is_special = normalized in special
@@ -198,7 +206,7 @@ def _extract_source_aware_page(page, page_number):
                     ),
                     "coordinates": item["coordinates"],
                 })
-                if normalized in {"references", "bibliography"}:
+                if is_reference_heading(text):
                     inside_references = True
 
     return {
@@ -214,15 +222,27 @@ def extract_source_aware_text_from_pdf(file_path):
     """Return pages, lines, blocks, spans and headings from one shared extraction."""
     file_path = _validate_pdf_path(file_path)
     pages, blocks, lines, spans, headings = [], [], [], [], []
+    inside_references = False
+
     try:
         with pymupdf.open(file_path) as pdf:
             for page_number, page in enumerate(pdf, start=1):
                 result = _extract_source_aware_page(page, page_number)
+
                 pages.append(result["page"])
                 blocks.extend(result["text_blocks"])
                 lines.extend(result["text_lines"])
                 spans.extend(result["formatted_spans"])
-                headings.extend(result["headings"])
+
+                # Reference sections commonly continue across page boundaries.
+                # Keep the reference heading itself so the chunker can exclude
+                # its section, but do not treat later reference entries as
+                # document headings on subsequent pages.
+                if not inside_references:
+                    for heading in result["headings"]:
+                        headings.append(heading)
+                        if is_reference_heading(heading.get("text")):
+                            inside_references = True
     except pymupdf.FileDataError as error:
         raise ValueError(f"Could not read PDF file: {error}") from error
     return {

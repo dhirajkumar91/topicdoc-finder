@@ -49,15 +49,23 @@ class RelevantPassage(BaseModel):
     similarity_score: float | None = None
     hybrid_score: float | None = None
     relevance_score: float | None = None
+
     hybrid_rank: int | None = None
     semantic_rank: int | None = None
     lexical_rank: int | None = None
+
+    # Cross-encoder reranking metadata
+    reranker_score: float | None = None
+    reranker_rank: int | None = None
+    ranking_stage: str | None = None
 
     # Optional for compact responses; blocks are the primary display content.
     content: str | None = None
 
 
 class RelevantTable(BaseModel):
+    """A relevant structured table with retrieval and reranking metadata."""
+
     table_id: str
     document_id: str
 
@@ -83,10 +91,17 @@ class RelevantTable(BaseModel):
     page_fragments: list | None = None
     coordinates: list | dict | None = None
 
-    similarity_score: float
+    similarity_score: float | None = None
+
+    # Cross-encoder table reranking metadata
+    table_reranker_score: float | None = None
+    table_reranker_rank: int | None = None
+    ranking_stage: str | None = None
 
 
 class ResearchPaperResult(BaseModel):
+    """A paper result with document-level and passage-level ranking metadata."""
+
     document_id: str
     title: str | None = None
     abstract: str | None = None
@@ -96,13 +111,22 @@ class ResearchPaperResult(BaseModel):
     source_url: str | None = None
     pdf_url: str | None = None
 
+    # Aggregated cross-encoder score across the strongest passages.
+    document_relevance_score: float | None = None
+
     # Deliberately excludes server-local file_path.
     similarity_score: float | None = None
     hybrid_score: float | None = None
     relevance_score: float | None = None
+
     hybrid_rank: int | None = None
     semantic_rank: int | None = None
     lexical_rank: int | None = None
+
+    # Cross-encoder reranking metadata for the strongest passage.
+    reranker_score: float | None = None
+    reranker_rank: int | None = None
+    ranking_stage: str | None = None
 
     retrieved_chunk_count: int
     relevant_passages: list[RelevantPassage]

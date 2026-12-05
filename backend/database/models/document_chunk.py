@@ -133,6 +133,7 @@ class DocumentChunk(Base):
             "coalesce(parent_section_title, ''))",
             persisted=True,
         ),
+        nullable=False,
     )
 
     embedding: Mapped[list[float]] = mapped_column(
