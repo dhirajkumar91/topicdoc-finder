@@ -225,26 +225,29 @@ def search_document_content(
     max_tables_per_document=3,
 ):
     """
-    Perform hybrid retrieval across text chunks and semantic table search.
+    Perform hybrid retrieval across text chunks and structured tables.
 
     Text chunks:
-        semantic search + PostgreSQL lexical search + RRF,
-        followed by document-level candidate diversification.
+        semantic search + PostgreSQL lexical search + RRF + evidence filtering.
 
     Tables:
-        Existing semantic table search, unchanged.
+        semantic table search + lexical table search + RRF.
+
+    This function returns the candidate pools without document diversification.
+    Cross-encoder reranking and diversification happen downstream, in that order.
 
     A single query embedding is reused for semantic chunk and table search.
 
     Args:
         query: User's search query.
-        chunk_limit: Maximum number of diversified chunk candidates returned.
-        table_limit: Maximum number of semantic table candidates returned.
-        candidate_limit: Number of candidates requested from each retrieval
-            method and maximum number of fused candidates considered before
-            diversification.
-        max_chunks_per_document: Maximum number of chunks selected from
-            any one document.
+        chunk_limit: Retained for API compatibility and candidate-pool sizing.
+        table_limit: Retained for API compatibility and table-pool sizing.
+        candidate_limit: Number of candidates requested from each passage
+            retrieval method and maximum number of fused passage candidates.
+        max_chunks_per_document: Retained for API compatibility; diversification
+            is performed after reranking by the document search service.
+        max_tables_per_document: Retained for API compatibility; table
+            diversification is performed after reranking downstream.
 
     Returns:
         {
@@ -301,16 +304,12 @@ def search_document_content(
     # document diversification so they never consume a paper's chunk quota.
     usable_chunk_results = filter_evidence_chunks(fused_chunk_results)
 
-    # Select chunks round-robin across documents while retaining the
-    # original RRF ranking metadata and scores on each selected chunk.
-    chunk_results = diversify_chunks_by_document(
-        chunks=usable_chunk_results,
-        limit=chunk_limit,
-        max_per_document=max_chunks_per_document,
-    )
+    # Return the full evidence-bearing fused candidate pool. Do not diversify
+    # yet: the cross-encoder must first reorder candidates by query relevance.
+    chunk_results = usable_chunk_results
 
-    # Retrieve semantic and lexical table candidates, fuse via RRF, and
-    # diversify across documents so one paper's tables cannot crowd out others.
+    # Retrieve semantic and lexical table candidates and fuse them via RRF.
+    # Table diversification also happens downstream, after table reranking.
     table_candidate_limit = max(table_limit * 3, 40)
     semantic_table_results = semantic_table_search(
         query_embedding=query_embedding,
@@ -320,16 +319,11 @@ def search_document_content(
         query=query,
         limit=table_candidate_limit,
     )
-    fused_table_results = reciprocal_rank_fusion(
+    table_results = reciprocal_rank_fusion(
         semantic_results=semantic_table_results,
         lexical_results=lexical_table_results,
         limit=table_candidate_limit,
         id_field="table_id",
-    )
-    table_results = diversify_tables_by_document(
-        tables=fused_table_results,
-        limit=table_limit,
-        max_per_document=max_tables_per_document,
     )
 
     return {

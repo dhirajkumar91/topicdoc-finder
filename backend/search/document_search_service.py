@@ -2,22 +2,13 @@ from collections import defaultdict
 from pathlib import Path
 import re
 
-from search.semantic_search_service import search_document_content
-from search.cross_encoder_reranker import (
-    rerank_chunks,
-    rerank_documents,
-    rerank_tables,
+from search.semantic_search_service import (
+    search_document_content,
+    diversify_chunks_by_document,
+    diversify_tables_by_document,
 )
-from search.evidence_filtering import (
-    NON_EVIDENTIARY_SECTION_PATTERNS as _NON_EVIDENTIARY_SECTION_PATTERNS,
-    filter_evidence_chunks as _filter_evidence_chunks,
-    is_non_evidentiary_chunk as _is_non_evidentiary_chunk,
-    normalize_section_label as _normalize_section_label,
-)
-from database.search_repository import (
-    get_document_summary_fallbacks,
-    get_original_pages_for_chunks,
-)
+from search.cross_encoder_reranker import rerank_chunks, rerank_tables
+from database.search_repository import get_original_pages_for_chunks
 
 
 def get_fallback_title(paper):
@@ -424,18 +415,15 @@ def _build_passage_blocks(content, source_start=0):
 
 
 
-def _document_reranker_score(
-    chunks,
-    header_score=None,
-    best_semantic_similarity=0.0,
-):
+def _document_reranker_score(chunks):
     """
-    Compute a document-level relevance score combining:
-    1. Multi-passage cross-encoder evidence (with single-chunk uncertainty penalty)
-    2. Title + abstract cross-encoder alignment
-    3. Strong conceptual semantic reinforcement when embeddings align closely
+    Aggregate the strongest passage evidence from a document.
 
-    This is a ranking score, not a probability.
+    The best passage remains important, but it cannot determine the entire
+    document ranking by itself. The mean of up to the three strongest passage
+    scores contributes as supporting evidence.
+
+    This is a ranking score, not a probability or a relevance threshold.
     """
     scores = sorted(
         (
@@ -453,123 +441,9 @@ def _document_reranker_score(
     strongest = scores[0]
     supporting_scores = scores[:3]
     supporting_mean = sum(supporting_scores) / len(supporting_scores)
-    passage_score = (0.6 * strongest) + (0.4 * supporting_mean)
 
-    # A single weak/moderate chunk should not rank equal to multiple
-    # independent supporting passages from the same paper.
-    if len(scores) == 1 and strongest < 2.0:
-        passage_score -= 1.0
+    return (0.6 * strongest) + (0.4 * supporting_mean)
 
-    if (
-        isinstance(header_score, (int, float))
-        and not isinstance(header_score, bool)
-    ):
-        base_score = (0.55 * passage_score) + (0.45 * float(header_score))
-    else:
-        base_score = passage_score
-
-    sem_sim = (
-        float(best_semantic_similarity)
-        if isinstance(best_semantic_similarity, (int, float))
-        and not isinstance(best_semantic_similarity, bool)
-        else 0.0
-    )
-    semantic_bonus = max(0.0, sem_sim - 0.60) * 20.0
-    return base_score + semantic_bonus
-
-
-def _best_semantic_similarity(chunks):
-    """Return the highest semantic-search cosine similarity among a paper's chunks."""
-    sims = [
-        float(chunk["similarity_score"])
-        for chunk in chunks
-        if chunk.get("semantic_rank") is not None
-        and isinstance(chunk.get("similarity_score"), (int, float))
-        and not isinstance(chunk.get("similarity_score"), bool)
-    ]
-    return max(sims) if sims else 0.0
-
-
-def _best_chunk_semantic_similarity(chunks):
-    """Return the cosine similarity of the highest-reranked chunk, if semantic."""
-    if not chunks:
-        return 0.0
-    top_chunk = chunks[0]
-    if (
-        top_chunk.get("semantic_rank") is not None
-        and isinstance(top_chunk.get("similarity_score"), (int, float))
-        and not isinstance(top_chunk.get("similarity_score"), bool)
-    ):
-        return float(top_chunk["similarity_score"])
-    return 0.0
-
-
-def _is_relevant_document(
-    document_score,
-    passage_score,
-    header_score,
-    best_sem_sim,
-    best_chunk_sem_sim=None,
-):
-    """Apply empirically validated multi-signal relevance criteria."""
-    if document_score is None:
-        return False
-
-    if best_chunk_sem_sim is None:
-        best_chunk_sem_sim = best_sem_sim
-
-    hdr = (
-        float(header_score)
-        if isinstance(header_score, (int, float))
-        and not isinstance(header_score, bool)
-        else float("-inf")
-    )
-    psg = (
-        float(passage_score)
-        if isinstance(passage_score, (int, float))
-        and not isinstance(passage_score, bool)
-        else float("-inf")
-    )
-
-    # 1. Strong direct cross-encoder evidence on passages or title/abstract.
-    # When title+abstract strongly disagrees (hdr < -9.5), require the
-    # highest-scoring passage itself to have semantic corroboration (>= 0.62)
-    # so lexical-only body matches cannot piggyback on another chunk's vector.
-    strong_cross_encoder = (
-        (psg >= -5.8 and (hdr >= -9.5 or best_chunk_sem_sim >= 0.62 or psg >= 0.0))
-        or (hdr >= -5.5 and (best_sem_sim >= 0.55 or psg >= -6.0))
-    )
-    # 2. Moderate title/abstract alignment corroborated by semantic similarity.
-    corroborated_header = hdr >= -8.0 and best_sem_sim >= 0.62 and psg >= -8.8
-    # 3. High semantic conceptual alignment (handles synonym/paraphrase queries).
-    strong_semantic = best_sem_sim >= 0.72 and max(psg, hdr) >= -11.0
-
-    return strong_cross_encoder or corroborated_header or strong_semantic
-
-
-def _is_relevant_table(table, qualified_doc_ids):
-    """Return True if a table is relevant and tied to a qualified paper."""
-    doc_id = str(table.get("document_id"))
-    if doc_id not in qualified_doc_ids:
-        return False
-
-    reranker_score = table.get("table_reranker_score")
-    if not isinstance(reranker_score, (int, float)) or isinstance(reranker_score, bool):
-        return False
-
-    sim = (
-        float(table["similarity_score"])
-        if isinstance(table.get("similarity_score"), (int, float))
-        and not isinstance(table.get("similarity_score"), bool)
-        else 0.0
-    )
-    has_lexical = table.get("lexical_rank") is not None
-
-    if reranker_score >= -5.5 and (sim >= 0.55 or has_lexical):
-        return True
-    if sim >= 0.64 and reranker_score >= -9.0:
-        return True
-    return False
 
 
 def _chunk_rank_score(chunk):
@@ -605,46 +479,6 @@ def _passage_ranking_fields(chunk):
     }
 
 
-def _is_substantive_passage_fragment(text):
-    """Return True if a sliced PDF passage fragment contains usable prose."""
-    if not isinstance(text, str):
-        return False
-    stripped = text.strip()
-    if not stripped:
-        return False
-    non_ws = re.sub(r"\s+", "", stripped)
-    if len(non_ws) < 35:
-        return False
-    alpha_words = re.findall(r"[A-Za-z]{2,}", stripped)
-    return len(alpha_words) >= 5
-
-
-def _passage_overlap_ratio(first, second):
-    """Compute overlap fraction relative to the shorter passage on the same page."""
-    if (
-        first.get("page_number") != second.get("page_number")
-        or not _valid_offset(first.get("source_start"))
-        or not _valid_offset(first.get("source_end"))
-        or not _valid_offset(second.get("source_start"))
-        or not _valid_offset(second.get("source_end"))
-    ):
-        return 0.0
-
-    overlap = max(
-        0,
-        min(first["source_end"], second["source_end"])
-        - max(first["source_start"], second["source_start"]),
-    )
-    if overlap <= 0:
-        return 0.0
-
-    shorter_len = min(
-        first["source_end"] - first["source_start"],
-        second["source_end"] - second["source_start"],
-    )
-    return overlap / shorter_len if shorter_len > 0 else 0.0
-
-
 def get_original_passages(chunks, original_pages, document_tables=None):
     """Return original PDF passages while excluding separately displayed tables.
 
@@ -655,10 +489,6 @@ def get_original_passages(chunks, original_pages, document_tables=None):
     table's PDF bounding box (and its immediately preceding table caption)
     are excluded from passage display. The canonical original page text is
     never modified.
-
-    Each chunk emits at most one primary substantive passage, tiny leftover
-    fragments are excluded, and overlapping passages from adjacent chunks on
-    the same page are deduplicated in rank order.
 
     Legacy chunks without source spans retain the page-level fallback and are
     explicitly marked as imprecise.
@@ -671,7 +501,6 @@ def get_original_passages(chunks, original_pages, document_tables=None):
         document_id = chunk["document_id"]
         source_spans = chunk.get("source_spans") or []
         merged_ranges = _merge_page_ranges(source_spans)
-        chunk_candidates = []
 
         # Compatibility for chunks created before source_spans was added.
         if not merged_ranges:
@@ -692,10 +521,7 @@ def get_original_passages(chunks, original_pages, document_tables=None):
                         continue
 
                     page_content = page["content"]
-                    if not page_content.strip():
-                        continue
-
-                    chunk_candidates.append({
+                    passage = {
                         "chunk_id": str(chunk["chunk_id"]),
                         "chunk_index": chunk["chunk_index"],
                         "section_chunk_index": chunk.get(
@@ -716,8 +542,24 @@ def get_original_passages(chunks, original_pages, document_tables=None):
                         "parent_section_title": chunk.get(
                             "parent_section_title"
                         ),
-                        "_document_id": document_id,
-                    })
+                    }
+
+                    source_key = (
+                        document_id,
+                        page_number,
+                        0,
+                        len(page_content),
+                    )
+                    existing = passages_by_source.get(source_key)
+
+                    if (
+                        existing is None
+                        or _chunk_rank_score(chunk)
+                        > _chunk_rank_score(existing)
+                    ):
+                        passages_by_source[source_key] = passage
+
+            continue
 
         for page_number, page_start, page_end in merged_ranges:
             page_key = (document_id, page_number)
@@ -772,7 +614,7 @@ def get_original_passages(chunks, original_pages, document_tables=None):
                     visible_start:visible_end
                 ]
 
-                if not _is_substantive_passage_fragment(passage_content):
+                if not passage_content.strip():
                     continue
 
                 passage_source_spans = [
@@ -789,7 +631,7 @@ def get_original_passages(chunks, original_pages, document_tables=None):
                     )
                 ]
 
-                chunk_candidates.append({
+                passage = {
                     "chunk_id": str(chunk["chunk_id"]),
                     "chunk_index": chunk["chunk_index"],
                     "section_chunk_index": chunk.get(
@@ -810,33 +652,24 @@ def get_original_passages(chunks, original_pages, document_tables=None):
                     "parent_section_title": chunk.get(
                         "parent_section_title"
                     ),
-                    "_document_id": document_id,
-                })
+                }
 
-        if not chunk_candidates:
-            continue
+                source_key = (
+                    document_id,
+                    page_number,
+                    visible_start,
+                    visible_end,
+                )
+                existing = passages_by_source.get(source_key)
 
-        # Keep the single longest substantive fragment for this chunk so one
-        # multi-page or table-split chunk cannot consume multiple passage slots.
-        best_for_chunk = max(
-            chunk_candidates,
-            key=lambda item: (
-                len(item["content"].strip()),
-                -item["page_number"],
-                -item["source_start"],
-            ),
-        )
-        source_key = (
-            best_for_chunk["_document_id"],
-            best_for_chunk["page_number"],
-            best_for_chunk["source_start"],
-            best_for_chunk["source_end"],
-        )
-        existing = passages_by_source.get(source_key)
-        if existing is None or _chunk_rank_score(chunk) > _chunk_rank_score(existing):
-            passages_by_source[source_key] = best_for_chunk
+                if (
+                    existing is None
+                    or _chunk_rank_score(chunk)
+                    > _chunk_rank_score(existing)
+                ):
+                    passages_by_source[source_key] = passage
 
-    ranked_passages = sorted(
+    return sorted(
         passages_by_source.values(),
         key=lambda passage: (
             passage.get("reranker_score")
@@ -849,18 +682,6 @@ def get_original_passages(chunks, original_pages, document_tables=None):
         ),
         reverse=True,
     )
-
-    deduplicated = []
-    for passage in ranked_passages:
-        doc_id = passage.pop("_document_id", None)
-        is_duplicate = any(
-            kept_doc == doc_id and _passage_overlap_ratio(passage, kept) >= 0.45
-            for kept_doc, kept in deduplicated
-        )
-        if not is_duplicate:
-            deduplicated.append((doc_id, passage))
-
-    return [passage for _, passage in deduplicated]
 
 
 def search_research_papers(
@@ -914,25 +735,35 @@ def search_research_papers(
     )
 
     chunk_results = search_results.get("chunks", [])
-    # References and administrative sections must not qualify a paper merely
-    # because they repeat query terms.
-    chunk_results = _filter_evidence_chunks(chunk_results)
+    table_results = search_results.get("tables", [])
 
-    # RRF has already combined semantic and lexical retrieval. Rerank only
-    # the top 50 fused evidence-bearing passage candidates; tables remain
-    # on their independent retrieval path.
+    # Evidence filtering is performed exactly once inside
+    # search_document_content(), before candidates reach the reranker.
+    # Rerank the highest-ranked 50 evidence-bearing passage candidates.
     chunk_results = rerank_chunks(
         query=query.strip(),
         candidates=chunk_results,
         top_k=50,
     )
-    table_results = search_results.get("tables", [])
-    # Tables have a separate relevance path: evaluate their paper context,
-    # section, title, and structured table text against the user's query.
+
+    # Tables follow an independent retrieval and reranking path.
     table_results = rerank_tables(
         query=query.strip(),
         candidates=table_results,
         top_k=50,
+    )
+
+    # Diversify only after cross-encoder scoring, so selection is based on
+    # reranker order rather than the earlier RRF order.
+    chunk_results = diversify_chunks_by_document(
+        chunks=chunk_results,
+        limit=chunk_pool_size,
+        max_per_document=3,
+    )
+    table_results = diversify_tables_by_document(
+        tables=table_results,
+        limit=table_pool_size,
+        max_per_document=3,
     )
 
     # Retrieve canonical original PDF pages corresponding to matched chunks.
@@ -943,42 +774,6 @@ def search_research_papers(
 
     for chunk in chunk_results:
         grouped_documents[chunk["document_id"]].append(chunk)
-
-    # Evaluate title + abstract (or opening/abstract chunk fallback) against
-    # the query so isolated body-chunk matches cannot mask off-topic papers.
-    missing_abstract_doc_ids = [
-        doc_id
-        for doc_id, doc_chunks in grouped_documents.items()
-        if not (doc_chunks[0].get("abstract") or "").strip()
-    ]
-    summary_fallbacks = (
-        get_document_summary_fallbacks(missing_abstract_doc_ids)
-        if missing_abstract_doc_ids
-        else {}
-    )
-    document_header_candidates = []
-    for doc_id, doc_chunks in grouped_documents.items():
-        first_chunk = doc_chunks[0]
-        abstract_text = (first_chunk.get("abstract") or "").strip()
-        fallback_text = summary_fallbacks.get(doc_id)
-        if not abstract_text and not fallback_text:
-            abstract_text = first_chunk.get("content") or ""
-        document_header_candidates.append({
-            "document_id": doc_id,
-            "title": get_fallback_title(first_chunk),
-            "abstract": abstract_text,
-            "summary_fallback": fallback_text,
-        })
-
-    reranked_headers = rerank_documents(
-        query=query.strip(),
-        candidates=document_header_candidates,
-        top_k=max(len(document_header_candidates), 1),
-    ) if document_header_candidates else []
-    header_scores_by_doc = {
-        item["document_id"]: item.get("document_header_reranker_score")
-        for item in reranked_headers
-    }
 
     # Group tables by document.
     grouped_tables = defaultdict(list)
@@ -1012,31 +807,13 @@ def search_research_papers(
             document_tables=document_tables,
         )
 
-        passage_only_score = _document_reranker_score(chunks)
-        header_reranker_score = header_scores_by_doc.get(document_id)
-        best_sem_sim = _best_semantic_similarity(chunks)
-        best_chunk_sem_sim = _best_chunk_semantic_similarity(chunks)
-        document_relevance_score = _document_reranker_score(
-            chunks,
-            header_score=header_reranker_score,
-            best_semantic_similarity=best_sem_sim,
-        )
-
-        if not _is_relevant_document(
-            document_score=document_relevance_score,
-            passage_score=passage_only_score,
-            header_score=header_reranker_score,
-            best_sem_sim=best_sem_sim,
-            best_chunk_sem_sim=best_chunk_sem_sim,
-        ):
-            continue
+        document_relevance_score = _document_reranker_score(chunks)
 
         document_result = {
             "document_id": str(document_id),
-            # Combined multi-passage, header, and semantic ranking score.
+            # Aggregated from multiple top passages; this is a ranking score,
+            # not a calibrated probability.
             "document_relevance_score": document_relevance_score,
-            "document_header_reranker_score": header_reranker_score,
-            "_best_semantic_similarity": best_sem_sim,
             "title": get_fallback_title(best_chunk),
             "abstract": best_chunk.get("abstract"),
             "authors": best_chunk.get("authors") or [],
@@ -1072,8 +849,7 @@ def search_research_papers(
 
         document_results.append(document_result)
 
-    # Rank documents using combined evidence across passages, title/abstract,
-    # and semantic alignment.
+    # Rank documents using evidence aggregated from their strongest passages.
     document_results.sort(
         key=lambda document: (
             document.get("document_relevance_score")
@@ -1089,52 +865,14 @@ def search_research_papers(
         reverse=True,
     )
 
-    # When the top result is a strong direct match, prune weak tangential
-    # candidates lacking strong semantic alignment.
-    if document_results:
-        top_score = document_results[0].get("document_relevance_score")
-        if isinstance(top_score, (int, float)) and top_score >= 6.0:
-            document_results = [
-                doc
-                for doc in document_results
-                if (
-                    (doc.get("document_relevance_score") or 0.0) >= 0.0
-                    or (doc.get("_best_semantic_similarity") or 0.0) >= 0.66
-                )
-            ]
-
-    final_documents = document_results[:limit]
-    for doc in final_documents:
-        doc.pop("_best_semantic_similarity", None)
-
-    qualified_doc_ids = {doc["document_id"] for doc in final_documents}
-
-    # Keep only relevant tables belonging to the returned qualified papers,
-    # ordered by table cross-encoder score and capped at tables_per_document.
-    sorted_tables = sorted(
+    # Keep table results independently ranked by cross-encoder evidence.
+    relevant_tables = sorted(
         table_results,
         key=lambda table: table.get("table_reranker_score", float("-inf")),
         reverse=True,
     )
-    relevant_tables = []
-    per_doc_table_counts = defaultdict(int)
-    for table in sorted_tables:
-        if not _is_relevant_table(table, qualified_doc_ids):
-            continue
-        doc_id = str(table["document_id"])
-        if per_doc_table_counts[doc_id] >= tables_per_document:
-            continue
-        per_doc_table_counts[doc_id] += 1
-        relevant_tables.append(table)
-
-    # Keep each document's nested relevant_tables consistent with filtered tables.
-    filtered_tables_by_doc = defaultdict(list)
-    for table in relevant_tables:
-        filtered_tables_by_doc[str(table["document_id"])].append(table)
-    for doc in final_documents:
-        doc["relevant_tables"] = filtered_tables_by_doc.get(doc["document_id"], [])
 
     return {
-        "results": final_documents,
+        "results": document_results[:limit],
         "relevant_tables": relevant_tables,
     }

@@ -1,3 +1,4 @@
+
 from unittest.mock import patch
 
 import pytest
@@ -23,8 +24,11 @@ def test_whitespace_query():
 @patch("search.semantic_search_service.lexical_search")
 @patch("search.semantic_search_service.semantic_search")
 @patch("search.semantic_search_service.generate_query_embedding")
-def test_search_documents(mock_embedding, mock_semantic_search, mock_lexical_search):
-
+def test_search_documents(
+    mock_embedding,
+    mock_semantic_search,
+    mock_lexical_search,
+):
     query = "deep learning for brain tumor detection"
 
     mock_embedding.return_value = [0.1] * 768
@@ -37,6 +41,7 @@ def test_search_documents(mock_embedding, mock_semantic_search, mock_lexical_sea
             "similarity_score": 0.85,
         }
     ]
+
     mock_lexical_search.return_value = [
         {
             "chunk_id": "chunk-1",
@@ -49,10 +54,12 @@ def test_search_documents(mock_embedding, mock_semantic_search, mock_lexical_sea
     results = search_documents(query, limit=5)
 
     mock_embedding.assert_called_once_with(query)
+
     mock_semantic_search.assert_called_once_with(
         query_embedding=[0.1] * 768,
         limit=50,
     )
+
     mock_lexical_search.assert_called_once_with(
         query=query,
         limit=50,
@@ -76,7 +83,6 @@ def test_search_documents_no_results(
     mock_semantic_search,
     mock_lexical_search,
 ):
-
     mock_embedding.return_value = [0.1] * 768
     mock_semantic_search.return_value = []
     mock_lexical_search.return_value = []
@@ -89,10 +95,12 @@ def test_search_documents_no_results(
         query_embedding=[0.1] * 768,
         limit=50,
     )
+
     mock_lexical_search.assert_called_once_with(
         query="quantum computing in medicine",
         limit=50,
     )
+
     assert results == []
 
 
@@ -101,7 +109,7 @@ def test_search_documents_no_results(
 @patch("search.semantic_search_service.lexical_search")
 @patch("search.semantic_search_service.semantic_search")
 @patch("search.semantic_search_service.generate_query_embedding")
-def test_search_document_content_diversifies_chunks_and_returns_tables(
+def test_search_document_content_returns_full_chunk_candidates_and_tables(
     mock_embedding,
     mock_semantic_search,
     mock_lexical_search,
@@ -109,12 +117,16 @@ def test_search_document_content_diversifies_chunks_and_returns_tables(
     mock_lexical_table_search,
 ):
     mock_embedding.return_value = [0.1] * 768
+
     mock_semantic_search.return_value = [
         {
             "chunk_id": f"c{i}",
             "document_id": "doc-a",
             "section_title": "Results",
-            "content": f"Substantive experimental finding paragraph number {i} with sufficient length.",
+            "content": (
+                f"Substantive experimental finding paragraph number {i} "
+                "with sufficient length."
+            ),
             "similarity_score": 0.9 - i * 0.01,
         }
         for i in range(5)
@@ -123,14 +135,24 @@ def test_search_document_content_diversifies_chunks_and_returns_tables(
             "chunk_id": "c-b1",
             "document_id": "doc-b",
             "section_title": "Introduction",
-            "content": "Substantive introduction content for document B with sufficient detail.",
+            "content": (
+                "Substantive introduction content for document B "
+                "with sufficient detail."
+            ),
             "similarity_score": 0.8,
         }
     ]
+
     mock_lexical_search.return_value = []
+
     mock_table_search.return_value = [
-        {"table_id": "t1", "document_id": "doc-a", "similarity_score": 0.78}
+        {
+            "table_id": "t1",
+            "document_id": "doc-a",
+            "similarity_score": 0.78,
+        }
     ]
+
     mock_lexical_table_search.return_value = []
 
     output = search_document_content(
@@ -140,16 +162,60 @@ def test_search_document_content_diversifies_chunks_and_returns_tables(
         max_chunks_per_document=2,
     )
 
-    assert len(output["chunks"]) == 3
-    doc_a_chunks = [c for c in output["chunks"] if c["document_id"] == "doc-a"]
-    assert len(doc_a_chunks) == 2
+    # All six evidence-filtered candidates should be returned.
+    # Diversification happens later, after cross-encoder reranking.
+    assert len(output["chunks"]) == 6
+
+    assert [
+        chunk["chunk_id"]
+        for chunk in output["chunks"]
+    ] == [
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c-b1",
+    ]
+
+    doc_a_chunks = [
+        chunk
+        for chunk in output["chunks"]
+        if chunk["document_id"] == "doc-a"
+    ]
+
+    assert len(doc_a_chunks) == 5
+
+    doc_b_chunks = [
+        chunk
+        for chunk in output["chunks"]
+        if chunk["document_id"] == "doc-b"
+    ]
+
+    assert len(doc_b_chunks) == 1
+
+    # Table candidates should still be returned.
     assert len(output["tables"]) == 1
+    assert output["tables"][0]["table_id"] == "t1"
 
 
 def test_reciprocal_rank_fusion_combines_ranks():
-    sem = [{"chunk_id": "c1", "similarity_score": 0.9}, {"chunk_id": "c2", "similarity_score": 0.8}]
-    lex = [{"chunk_id": "c2", "lexical_score": 5.0}, {"chunk_id": "c3", "lexical_score": 4.0}]
-    fused = reciprocal_rank_fusion(sem, lex, limit=10)
+    sem = [
+        {"chunk_id": "c1", "similarity_score": 0.9},
+        {"chunk_id": "c2", "similarity_score": 0.8},
+    ]
+
+    lex = [
+        {"chunk_id": "c2", "lexical_score": 5.0},
+        {"chunk_id": "c3", "lexical_score": 4.0},
+    ]
+
+    fused = reciprocal_rank_fusion(
+        sem,
+        lex,
+        limit=10,
+    )
+
     assert fused[0]["chunk_id"] == "c2"
     assert fused[0]["semantic_rank"] == 2
     assert fused[0]["lexical_rank"] == 1
@@ -163,8 +229,21 @@ def test_diversify_chunks_by_document_round_robin():
         {"chunk_id": "a3", "document_id": "a"},
         {"chunk_id": "b1", "document_id": "b"},
     ]
-    diversified = diversify_chunks_by_document(chunks, limit=3, max_per_document=2)
-    assert [c["chunk_id"] for c in diversified] == ["a1", "b1", "a2"]
+
+    diversified = diversify_chunks_by_document(
+        chunks,
+        limit=3,
+        max_per_document=2,
+    )
+
+    assert [
+        chunk["chunk_id"]
+        for chunk in diversified
+    ] == [
+        "a1",
+        "b1",
+        "a2",
+    ]
 
 
 @patch("search.semantic_search_service.lexical_table_search")
@@ -180,29 +259,40 @@ def test_non_evidentiary_chunks_filtered_before_diversification(
     mock_lexical_table_search,
 ):
     mock_embedding.return_value = [0.1] * 768
+
     mock_semantic_search.return_value = [
         {
             "chunk_id": "admin-1",
             "document_id": "doc-a",
             "section_title": "Authorship contribution",
-            "content": "Alice: methodology, software, writing - review & editing, supervision.",
+            "content": (
+                "Alice: methodology, software, writing - review & editing, "
+                "supervision."
+            ),
             "similarity_score": 0.95,
         },
         {
             "chunk_id": "ev-1",
             "document_id": "doc-a",
             "section_title": "Results",
-            "content": "Machine learning classifier achieved 92% accuracy on patient speech recordings.",
+            "content": (
+                "Machine learning classifier achieved 92% accuracy "
+                "on patient speech recordings."
+            ),
             "similarity_score": 0.88,
         },
         {
             "chunk_id": "ev-2",
             "document_id": "doc-a",
             "section_title": "Discussion",
-            "content": "Cross-lingual acoustic features generalized reliably across all clinical cohorts.",
+            "content": (
+                "Cross-lingual acoustic features generalized reliably "
+                "across all clinical cohorts."
+            ),
             "similarity_score": 0.85,
         },
     ]
+
     mock_lexical_search.return_value = []
     mock_table_search.return_value = []
     mock_lexical_table_search.return_value = []
@@ -214,4 +304,12 @@ def test_non_evidentiary_chunks_filtered_before_diversification(
         max_chunks_per_document=2,
     )
 
-    assert [c["chunk_id"] for c in output["chunks"]] == ["ev-1", "ev-2"]
+    # Non-evidentiary content must be removed before candidates
+    # reach the reranking stage.
+    assert [
+        chunk["chunk_id"]
+        for chunk in output["chunks"]
+    ] == [
+        "ev-1",
+        "ev-2",
+    ]
