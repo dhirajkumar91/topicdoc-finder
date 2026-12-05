@@ -2,9 +2,11 @@ from embeddings.embedding_service import generate_query_embedding
 
 from database.search_repository import (
     lexical_search,
+    lexical_table_search,
     semantic_search,
     semantic_table_search,
 )
+from search.evidence_filtering import filter_evidence_chunks
 
 
 RRF_K = 60
@@ -15,9 +17,10 @@ def reciprocal_rank_fusion(
     lexical_results,
     limit=50,
     rrf_k=RRF_K,
+    id_field="chunk_id",
 ):
     """
-    Combine semantic and lexical chunk results using Reciprocal Rank Fusion.
+    Combine semantic and lexical results using Reciprocal Rank Fusion.
 
     RRF uses result positions rather than adding cosine similarity and
     PostgreSQL ts_rank scores, because those scores have different scales.
@@ -43,13 +46,13 @@ def reciprocal_rank_fusion(
 
     def add_ranked_results(results, rank_field):
         for rank, result in enumerate(results, start=1):
-            # UUID values are returned by SQLAlchemy for chunk_id.
+            # UUID values are returned by SQLAlchemy for item IDs.
             # String conversion makes IDs robust across repository adapters.
-            chunk_id = result.get("chunk_id")
-            if chunk_id is None:
+            item_id = result.get(id_field)
+            if item_id is None:
                 continue
 
-            key = str(chunk_id)
+            key = str(item_id)
 
             if key not in fused:
                 fused[key] = {
@@ -64,7 +67,7 @@ def reciprocal_rank_fusion(
             item["hybrid_score"] += 1.0 / (rrf_k + rank)
 
             # Prefer non-null metadata and preserve the semantic similarity
-            # if the same chunk appears in both result lists.
+            # if the same item appears in both result lists.
             for field, value in result.items():
                 if item.get(field) is None and value is not None:
                     item[field] = value
@@ -92,41 +95,31 @@ def reciprocal_rank_fusion(
     return ranked_results[:limit]
 
 
-def diversify_chunks_by_document(
-    chunks,
+def diversify_items_by_document(
+    items,
     limit=50,
     max_per_document=3,
 ):
     """
-    Select high-ranked chunks while preventing one document from
-    dominating the candidate pool.
-
-    Chunks are grouped by document, then selected round-robin:
-    first the best chunk from each document, then the second-best,
-    and so on. The original ranking order within each document is
-    preserved.
-
-    Chunks without a document_id are retained as individual candidates
-    rather than silently discarded.
+    Select high-ranked items round-robin across documents while preventing one
+    document from dominating the candidate pool.
     """
 
-    if not chunks or limit <= 0 or max_per_document <= 0:
+    if not items or limit <= 0 or max_per_document <= 0:
         return []
 
     document_buckets = {}
 
-    for index, chunk in enumerate(chunks):
-        document_id = chunk.get("document_id")
+    for index, item in enumerate(items):
+        document_id = item.get("document_id")
 
-        # A chunk should normally have a document_id. If it does not,
-        # treat it as its own group so that it is not lost.
         bucket_key = (
             ("document", str(document_id))
             if document_id is not None
             else ("unknown", index)
         )
 
-        document_buckets.setdefault(bucket_key, []).append(chunk)
+        document_buckets.setdefault(bucket_key, []).append(item)
 
     diversified = []
     round_index = 0
@@ -134,12 +127,12 @@ def diversify_chunks_by_document(
     while len(diversified) < limit:
         added_in_round = False
 
-        for document_chunks in document_buckets.values():
+        for document_items in document_buckets.values():
             if round_index < min(
-                len(document_chunks),
+                len(document_items),
                 max_per_document,
             ):
-                diversified.append(document_chunks[round_index])
+                diversified.append(document_items[round_index])
                 added_in_round = True
 
                 if len(diversified) >= limit:
@@ -151,6 +144,32 @@ def diversify_chunks_by_document(
         round_index += 1
 
     return diversified
+
+
+def diversify_chunks_by_document(
+    chunks,
+    limit=50,
+    max_per_document=3,
+):
+    """Select high-ranked chunks across documents while capping per-document count."""
+    return diversify_items_by_document(
+        items=chunks,
+        limit=limit,
+        max_per_document=max_per_document,
+    )
+
+
+def diversify_tables_by_document(
+    tables,
+    limit=50,
+    max_per_document=3,
+):
+    """Select high-ranked tables across documents while capping per-document count."""
+    return diversify_items_by_document(
+        items=tables,
+        limit=limit,
+        max_per_document=max_per_document,
+    )
 
 
 def search_documents(
@@ -203,6 +222,7 @@ def search_document_content(
     table_limit=50,
     candidate_limit=None,
     max_chunks_per_document=3,
+    max_tables_per_document=3,
 ):
     """
     Perform hybrid retrieval across text chunks and semantic table search.
@@ -277,18 +297,39 @@ def search_document_content(
         limit=candidate_limit,
     )
 
+    # Filter out non-evidentiary sections and low-quality boilerplate before
+    # document diversification so they never consume a paper's chunk quota.
+    usable_chunk_results = filter_evidence_chunks(fused_chunk_results)
+
     # Select chunks round-robin across documents while retaining the
     # original RRF ranking metadata and scores on each selected chunk.
     chunk_results = diversify_chunks_by_document(
-        chunks=fused_chunk_results,
+        chunks=usable_chunk_results,
         limit=chunk_limit,
         max_per_document=max_chunks_per_document,
     )
 
-    # Preserve the existing semantic table retrieval pipeline.
-    table_results = semantic_table_search(
+    # Retrieve semantic and lexical table candidates, fuse via RRF, and
+    # diversify across documents so one paper's tables cannot crowd out others.
+    table_candidate_limit = max(table_limit * 3, 40)
+    semantic_table_results = semantic_table_search(
         query_embedding=query_embedding,
+        limit=table_candidate_limit,
+    )
+    lexical_table_results = lexical_table_search(
+        query=query,
+        limit=table_candidate_limit,
+    )
+    fused_table_results = reciprocal_rank_fusion(
+        semantic_results=semantic_table_results,
+        lexical_results=lexical_table_results,
+        limit=table_candidate_limit,
+        id_field="table_id",
+    )
+    table_results = diversify_tables_by_document(
+        tables=fused_table_results,
         limit=table_limit,
+        max_per_document=max_tables_per_document,
     )
 
     return {

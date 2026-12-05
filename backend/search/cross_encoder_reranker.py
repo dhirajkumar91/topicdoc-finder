@@ -4,6 +4,7 @@ The model is loaded lazily once per process. Passage and table candidates are
 copied before ranking so the original retrieval results are not mutated.
 """
 
+import re
 from threading import Lock
 from typing import Any
 
@@ -13,6 +14,9 @@ MODEL_DEVICE = "cpu"
 MODEL_MAX_LENGTH = 512
 PREDICTION_BATCH_SIZE = 8
 DEFAULT_RERANK_CANDIDATES = 50
+_MAX_PASSAGE_BODY_CHARS = 1400
+_MAX_TABLE_BODY_CHARS = 1200
+_MAX_ABSTRACT_CHARS = 1200
 
 _model = None
 _model_lock = Lock()
@@ -54,23 +58,75 @@ def _get_model():
 
 
 def _clean_text(value: Any) -> str:
-    """Return a stripped string, or an empty string for other values."""
-    return value.strip() if isinstance(value, str) else ""
+    """Return a normalized single-line string for cross-encoder scoring."""
+    if isinstance(value, (list, tuple)):
+        parts = [_clean_text(item) for item in value]
+        return " | ".join(part for part in parts if part)
+    if not isinstance(value, str):
+        return ""
+    # Rejoin hyphenated line wraps from PDF extraction only inside the
+    # ephemeral reranker string; original PDF records remain untouched.
+    cleaned = re.sub(r"([A-Za-z])-\s*\r?\n\s*([A-Za-z])", r"\1\2", value)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    """Truncate text at a word boundary to fit within the 512-token window."""
+    if len(text) <= max_chars:
+        return text
+    truncated = text[:max_chars]
+    last_space = truncated.rfind(" ")
+    if last_space > int(max_chars * 0.7):
+        return truncated[:last_space].rstrip()
+    return truncated.rstrip()
+
+
+def _clean_table_body(table_text: str) -> str:
+    """Strip redundant metadata prefixes and [empty] cell clutter from table_text."""
+    if not isinstance(table_text, str) or not table_text.strip():
+        return ""
+
+    kept_lines = []
+    for raw_line in table_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(
+            r"^(?:Table title|Section|Parent section|Extraction method|Table data)\s*:",
+            line,
+            flags=re.IGNORECASE,
+        ):
+            continue
+        if re.match(r"^Column headers\s*:", line, flags=re.IGNORECASE):
+            continue
+        cells = [
+            cell.strip()
+            for cell in line.split("|")
+            if cell.strip() and cell.strip() != "[empty]"
+        ]
+        if cells:
+            kept_lines.append(" | ".join(cells))
+
+    cleaned = " ; ".join(kept_lines)
+    return _clean_text(cleaned)
 
 
 def _build_passage_text(candidate: dict[str, Any]) -> str:
     """Build a compact context string for a passage candidate."""
-    content = _clean_text(candidate.get("content"))
-    title = _clean_text(candidate.get("title"))
-    section = _clean_text(candidate.get("section_title"))
-    parent_section = _clean_text(candidate.get("parent_section_title"))
+    content = _truncate_text(_clean_text(candidate.get("content")), _MAX_PASSAGE_BODY_CHARS)
+    title = _truncate_text(_clean_text(candidate.get("title")), 240)
+    section = _truncate_text(_clean_text(candidate.get("section_title")), 140)
+    parent_section = _truncate_text(
+        _clean_text(candidate.get("parent_section_title")),
+        140,
+    )
 
     context_parts = []
     if title:
         context_parts.append(f"Paper title: {title}")
     if parent_section:
         context_parts.append(f"Parent section: {parent_section}")
-    if section:
+    if section and section != parent_section:
         context_parts.append(f"Section: {section}")
     if content:
         context_parts.append(f"Passage: {content}")
@@ -80,28 +136,60 @@ def _build_passage_text(candidate: dict[str, Any]) -> str:
 
 def _build_table_text(candidate: dict[str, Any]) -> str:
     """Build a table-aware context string for cross-encoder evaluation."""
-    title = _clean_text(candidate.get("title"))
-    table_title = _clean_text(candidate.get("table_title"))
-    section = _clean_text(candidate.get("section_title"))
-    parent_section = _clean_text(candidate.get("parent_section_title"))
-    table_text = _clean_text(candidate.get("table_text"))
-    footnotes = _clean_text(candidate.get("footnotes"))
+    title = _truncate_text(_clean_text(candidate.get("title")), 240)
+    table_title = _truncate_text(_clean_text(candidate.get("table_title")), 240)
+    section = _truncate_text(_clean_text(candidate.get("section_title")), 140)
+    parent_section = _truncate_text(
+        _clean_text(candidate.get("parent_section_title")),
+        140,
+    )
+    column_headers = _truncate_text(
+        _clean_text(candidate.get("column_headers")),
+        240,
+    )
+    table_body = _truncate_text(
+        _clean_table_body(candidate.get("table_text") or ""),
+        _MAX_TABLE_BODY_CHARS,
+    )
+    if not table_body:
+        table_body = _truncate_text(
+            _clean_text(candidate.get("table_text")),
+            _MAX_TABLE_BODY_CHARS,
+        )
+    footnotes = _truncate_text(_clean_text(candidate.get("footnotes")), 240)
 
-    # table_text is the canonical searchable representation assembled during
-    # PDF extraction. Use structured fields as context, not as replacements.
     context_parts = []
     if title:
         context_parts.append(f"Paper title: {title}")
     if parent_section:
         context_parts.append(f"Parent section: {parent_section}")
-    if section:
+    if section and section != parent_section:
         context_parts.append(f"Section: {section}")
     if table_title:
         context_parts.append(f"Table title: {table_title}")
-    if table_text:
-        context_parts.append(f"Table contents: {table_text}")
+    if column_headers:
+        context_parts.append(f"Columns: {column_headers}")
+    if table_body:
+        context_parts.append(f"Table data: {table_body}")
     if footnotes:
         context_parts.append(f"Table footnotes: {footnotes}")
+
+    return "\n".join(context_parts)
+
+
+def _build_document_text(candidate: dict[str, Any]) -> str:
+    """Build a paper-level title + abstract/summary string for document reranking."""
+    title = _truncate_text(_clean_text(candidate.get("title")), 260)
+    abstract = _truncate_text(
+        _clean_text(candidate.get("abstract") or candidate.get("summary_fallback")),
+        _MAX_ABSTRACT_CHARS,
+    )
+
+    context_parts = []
+    if title:
+        context_parts.append(f"Paper title: {title}")
+    if abstract:
+        context_parts.append(f"Abstract: {abstract}")
 
     return "\n".join(context_parts)
 
@@ -205,4 +293,21 @@ def rerank_tables(
         score_field="table_reranker_score",
         rank_field="table_reranker_rank",
         ranking_stage="table_cross_encoder",
+    )
+
+
+def rerank_documents(
+    query: str,
+    candidates: list[dict[str, Any]],
+    top_k: int = DEFAULT_RERANK_CANDIDATES,
+) -> list[dict[str, Any]]:
+    """Score document-level title and abstract/summary against the query."""
+    return _score_candidates(
+        query=query,
+        candidates=candidates,
+        top_k=top_k,
+        text_builder=_build_document_text,
+        score_field="document_header_reranker_score",
+        rank_field="document_header_reranker_rank",
+        ranking_stage="document_cross_encoder",
     )

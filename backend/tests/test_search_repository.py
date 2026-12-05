@@ -40,6 +40,13 @@ def test_semantic_search_returns_results():
         "page_end": 2,
         "content": "Machine learning research content.",
         "character_count": 34,
+        "source_spans": [
+            {
+                "page_number": 1,
+                "page_text_start": 0,
+                "page_text_end": 34,
+            }
+        ],
         "title": "Machine Learning Research",
         "abstract": "Research on machine learning.",
         "authors": ["Author A"],
@@ -48,6 +55,7 @@ def test_semantic_search_returns_results():
         "source_url": "https://example.com/paper",
         "pdf_url": "https://example.com/paper.pdf",
         "file_path": "downloads/paper.pdf",
+        "original_filename": "paper.pdf",
         "distance": 0.15,
     }
 
