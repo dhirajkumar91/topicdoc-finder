@@ -113,6 +113,7 @@ class ResearchPaperResult(BaseModel):
 
     # Aggregated cross-encoder score across the strongest passages.
     document_relevance_score: float | None = None
+    document_header_reranker_score: float | None = None
 
     # Deliberately excludes server-local file_path.
     similarity_score: float | None = None

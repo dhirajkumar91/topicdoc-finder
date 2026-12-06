@@ -235,3 +235,69 @@ def test_search_research_papers_and_api_schema_compatibility(
         assert validated.total_tables == 1
         assert "file_path" not in api_payload["results"][0]
         assert "raw_table_data" not in api_payload["relevant_tables"][0]
+
+
+def test_covid_india_regression_rejects_negative_reranker_distractors_and_unaligned_docs():
+    from search.relevance_gating import (
+        compute_document_alignment,
+        filter_relevant_passages,
+    )
+
+    query = "Impact of covid 19 in India"
+
+    # Relevant paper: matches both COVID-19 and India across title, abstract, and passages.
+    india_covid_align = compute_document_alignment(
+        query=query,
+        title="Covid- 19 Confirmed, Recovered, Death Cases In India: Ratio Analysis",
+        abstract="The novel coronavirus (COVID-19) has affected India across states.",
+        chunks=[{"content": "Maharashtra is the most impacted state in India."}],
+    )
+    assert india_covid_align["unmatched_entity_terms"] == []
+    assert _is_relevant_document(
+        document_score=7.03,
+        passage_score=7.14,
+        header_score=7.15,
+        best_sem_sim=0.78,
+        alignment=india_covid_align,
+    )
+
+    # Off-topic distractors with strongly negative cross-encoder scores must be rejected.
+    for title, psg, hdr, sim in [
+        ("A Study on Customer Satisfaction towards Mahindra Scorpio", -10.03, -10.93, 0.64),
+        ("Effects of screen time on eye sight: Survey Based Study", -11.12, -11.17, 0.63),
+        ("Dysarthria Detection Using Deep Learning", -11.34, -11.12, 0.63),
+    ]:
+        align = compute_document_alignment(query=query, title=title, abstract="", chunks=[])
+        assert not _is_relevant_document(
+            document_score=psg,
+            passage_score=psg,
+            header_score=hdr,
+            best_sem_sim=sim,
+            alignment=align,
+        )
+
+    # Unaligned COVID paper (Pakistan study whose bibliography mentioning "Indian journal" was filtered).
+    eyesight_align = compute_document_alignment(
+        query=query,
+        title="Eye Sight - A Bull's Eye Target of COVID-19",
+        abstract="Cross-sectional survey at Army Medical College Rawalpindi on eye sight.",
+        chunks=[{"content": "Increased screen time during COVID-19 lockdown caused headaches."}],
+    )
+    assert "india" in eyesight_align["unmatched_entity_terms"]
+    assert not _is_relevant_document(
+        document_score=1.5,
+        passage_score=-1.2,
+        header_score=1.995,
+        best_sem_sim=0.66,
+        alignment=eyesight_align,
+    )
+
+    # Passage pruning keeps top passage and drops tangential low-scoring extras.
+    pruned = filter_relevant_passages(
+        [
+            {"chunk_id": "p1", "reranker_score": 7.1, "similarity_score": 0.78},
+            {"chunk_id": "p2", "reranker_score": -9.5, "similarity_score": 0.52},
+        ],
+        limit=2,
+    )
+    assert [p["chunk_id"] for p in pruned] == ["p1"]

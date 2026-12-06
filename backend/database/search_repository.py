@@ -9,14 +9,15 @@ from database.session import SessionLocal
 EMBEDDING_DIMENSION = 768
 
 LEXICAL_STOP_WORDS = {
-    "a", "an", "and", "are", "as", "at", "be", "been", "being",
-    "but", "by", "for", "from", "had", "has", "have", "he", "her",
-    "hers", "him", "his", "how", "i", "if", "in", "into", "is",
-    "it", "its", "me", "my", "of", "on", "or", "our", "ours",
-    "she", "so", "than", "that", "the", "their", "theirs", "them",
+    "a", "across", "among", "an", "and", "are", "as", "at", "be", "been",
+    "being", "between", "but", "by", "during", "for", "from", "had", "has",
+    "have", "he", "her", "hers", "him", "his", "how", "i", "if", "in",
+    "into", "is", "it", "its", "me", "my", "of", "on", "or", "our", "ours",
+    "per", "she", "so", "than", "that", "the", "their", "theirs", "them",
     "then", "there", "these", "they", "this", "those", "to", "too",
-    "us", "was", "we", "were", "what", "when", "where", "which",
-    "who", "why", "will", "with", "you", "your",
+    "toward", "towards", "us", "via", "was", "we", "were", "what", "when",
+    "where", "which", "who", "why", "will", "with", "within", "without",
+    "you", "your",
 }
 
 # Domain-neutral research framing words that should not by themselves qualify

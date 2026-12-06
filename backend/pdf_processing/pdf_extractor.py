@@ -6,8 +6,10 @@ import statistics
 from copy import deepcopy
 
 from pdf_processing.heading_utils import (
-    normalize_section_heading,
+    REFERENCE_SECTION_NAMES,
+    is_boilerplate_heading_candidate,
     is_reference_heading,
+    normalize_section_heading,
 )
 
 
@@ -154,7 +156,12 @@ def _extract_source_aware_page(page, page_number):
             item["font_size"] for item in lines
         )
         numbered_pattern = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z]")
-        special = {"abstract", "acknowledgements", "acknowledgments", "references", "bibliography"}
+        special = {
+            *REFERENCE_SECTION_NAMES,
+            "abstract",
+            "acknowledgements",
+            "acknowledgments",
+        }
         abstract_index = next(
             (
                 i for i, item in enumerate(lines)
@@ -169,6 +176,8 @@ def _extract_source_aware_page(page, page_number):
             text = item["text"].strip()
             normalized = normalize_section_heading(text)
             if inside_references:
+                continue
+            if is_boilerplate_heading_candidate(text):
                 continue
             is_special = normalized in special
             if is_special:

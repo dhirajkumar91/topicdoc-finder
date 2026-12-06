@@ -76,6 +76,17 @@ def test_cross_encoder_reranking_happens_before_diversification():
             return_value=[],
         ),
         patch(
+            "search.document_search_service.rerank_documents",
+            return_value=[
+                {"document_id": "doc-b", "document_header_reranker_score": 5.0},
+                {"document_id": "doc-a", "document_header_reranker_score": 4.0},
+            ],
+        ),
+        patch(
+            "search.document_search_service.get_document_summary_fallbacks",
+            return_value={},
+        ),
+        patch(
             "search.document_search_service.diversify_chunks_by_document",
             wraps=diversify_chunks_by_document,
         ) as mock_diversify,
