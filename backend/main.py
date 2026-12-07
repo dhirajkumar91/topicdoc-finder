@@ -8,6 +8,7 @@ from api.routes.documents import router as documents_router
 from api.routes.downloads import router as downloads_router
 from api.routes.processing import router as processing_router
 from api.routes.table_details import router as table_details_router
+from api.routes.research_gap import router as research_gap_router
 
 
 app = FastAPI(
@@ -92,3 +93,11 @@ def health_check():
     return {
         "status": "healthy"
     }
+
+
+# Research Gap Configuration API
+app.include_router(
+    research_gap_router,
+    prefix="/api/research-gap",
+    tags=["Research Gap Analysis"],
+)
