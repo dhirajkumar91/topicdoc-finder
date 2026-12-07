@@ -1,0 +1,26 @@
+{
+    "gap_discovery": {
+        "enabled": true,
+        "dimensions": [
+            "architectural",
+            "algorithmic",
+            "methodological",
+            "dataset",
+            "evaluation",
+            "scalability",
+            "security",
+            "explainability",
+            "application",
+            "theoretical",
+            "integration",
+            "reproducibility"
+        ],
+        "selection_mode": "all"
+    },
+    "multi_dimensional_investigation": {
+        "enabled": true,
+        "strategy": "automatic",
+        "combinations": []
+    },
+    "minimum_gap_target": 4
+}
