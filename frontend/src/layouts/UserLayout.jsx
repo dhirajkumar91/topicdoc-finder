@@ -7,6 +7,9 @@ import {
   X,
   PanelLeftClose,
   PanelLeftOpen,
+  WandSparkles,
+  FileSearch,
+  GitCompareArrows,
 } from 'lucide-react'
 
 const SIDEBAR_WIDTH_KEY = 'topicdoc-user-sidebar-width'
@@ -171,6 +174,27 @@ export default function UserLayout() {
             <Search size={19} className="shrink-0" />
             {!isCompact && <span className="min-w-0 truncate">Knowledge Base Search</span>}
           </NavLink>
+          {[
+            { to: '/paper-analysis', label: 'Paper Analysis', Icon: FileSearch },
+            { to: '/paper-gap-analyzer', label: 'Paper Gap Analyzer', Icon: WandSparkles },
+            { to: '/cross-paper-analysis', label: 'Cross Paper Analysis', Icon: GitCompareArrows },
+          ].map(({ to, label, Icon }) => (
+            <NavLink
+              key={to}
+              to={to}
+              title={isCompact ? label : undefined}
+              aria-label={label}
+              onClick={() => setIsMobileOpen(false)}
+              className={({ isActive }) =>
+                `mt-1 flex min-h-11 items-center rounded-lg text-sm font-medium transition-colors ${
+                  isCompact ? 'justify-center px-0' : 'gap-3 px-3'
+                } ${isActive ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'}`
+              }
+            >
+              <Icon size={19} className="shrink-0" />
+              {!isCompact && <span className="min-w-0 truncate">{label}</span>}
+            </NavLink>
+          ))}
         </nav>
 
         <div className={`mt-auto shrink-0 border-t border-slate-200 py-3 ${isCompact ? 'px-2' : 'px-3'}`}>

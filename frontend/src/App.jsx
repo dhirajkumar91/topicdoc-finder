@@ -5,6 +5,9 @@ import ResearchDiscovery from './pages/ResearchDiscovery'
 import Documents from './pages/Documents'
 import AdminLayout from './layouts/AdminLayout'
 import UserLayout from './layouts/UserLayout'
+import PaperAnalysis from './pages/PaperAnalysis'
+import PaperGapAnalyzer from './pages/PaperGapAnalyzer'
+import CrossPaperAnalysis from './pages/CrossPaperAnalysis'
 
 function App() {
   return (
@@ -13,6 +16,9 @@ function App() {
         {/* User workspace */}
         <Route element={<UserLayout />}>
           <Route path="/" element={<UserSearch />} />
+          <Route path="/paper-analysis" element={<PaperAnalysis />} />
+          <Route path="/paper-gap-analyzer" element={<PaperGapAnalyzer />} />
+          <Route path="/cross-paper-analysis" element={<CrossPaperAnalysis />} />
         </Route>
 
         {/* Admin workspace */}
