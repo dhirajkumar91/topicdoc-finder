@@ -8,6 +8,7 @@ from database.models import (
     DocumentChunk, 
     DocumentTable,
     DocumentPage,
+    AnalysisReport,
 )
 from database.session import DATABASE_URL, engine
 

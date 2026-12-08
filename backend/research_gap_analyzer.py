@@ -83,19 +83,14 @@ if FALLBACK_MODEL == MODEL:
     print("[WARNING] Primary and fallback models are identical; disabling fallback.")
     FALLBACK_MODEL = ""
 
-if not API_KEY:
-    raise ValueError(
-        "GEMINI_API_KEY is missing. Add it to the .env file "
-        "in the project root."
-    )
-
-
 # --------------------------------------------------
 # 2. GEMINI CLIENT AND RETRY HELPERS
 # --------------------------------------------------
 
 def create_client():
     """Create a Gemini API client."""
+    if not API_KEY:
+        raise ValueError("GEMINI_API_KEY is missing. Add it to backend/.env.")
     return genai.Client(api_key=API_KEY)
 
 
