@@ -1,5 +1,6 @@
 import math
 import re
+from collections import defaultdict
 
 from sqlalchemy import Float, and_, case, func, or_, select
 
@@ -628,3 +629,113 @@ def get_document_summary_fallbacks(document_ids):
         if doc_id not in summaries or section.startswith("abstract"):
             summaries[doc_id] = row.content
     return summaries
+
+
+# --------------------------------------------------
+# Full-document evidence loading for summarization
+# --------------------------------------------------
+
+
+def get_document_chunks(document_ids, limit_per_document=None):
+    """Fetch all stored chunks for the given documents, grouped by document_id.
+
+    Chunks are ordered by chunk_index so section flow (introduction, methods,
+    results, discussion) is preserved. ``limit_per_document`` caps the number
+    returned per document before query-aligned re-ranking happens downstream.
+    """
+    if not document_ids:
+        return {}
+
+    statement = (
+        select(
+            DocumentChunk.id.label("chunk_id"),
+            DocumentChunk.document_id,
+            DocumentChunk.chunk_index,
+            DocumentChunk.section_chunk_index,
+            DocumentChunk.section_title,
+            DocumentChunk.parent_section_title,
+            DocumentChunk.page_start,
+            DocumentChunk.page_end,
+            DocumentChunk.content,
+            DocumentChunk.character_count,
+            DocumentChunk.source_spans,
+        )
+        .where(DocumentChunk.document_id.in_(list(document_ids)))
+        .order_by(DocumentChunk.document_id, DocumentChunk.chunk_index.asc())
+    )
+    with SessionLocal() as session:
+        rows = session.execute(statement).all()
+
+    chunks_by_doc = defaultdict(list)
+    for row in rows:
+        doc_id = str(row.document_id)
+        chunks_by_doc[doc_id].append({
+            "chunk_id": str(row.chunk_id),
+            "chunk_index": row.chunk_index,
+            "section_chunk_index": row.section_chunk_index,
+            "section_title": row.section_title,
+            "parent_section_title": row.parent_section_title,
+            "page_start": row.page_start,
+            "page_end": row.page_end,
+            "content": row.content,
+            "character_count": row.character_count,
+            "source_spans": row.source_spans,
+        })
+
+    if limit_per_document is not None and limit_per_document > 0:
+        for doc_id in chunks_by_doc:
+            chunks_by_doc[doc_id] = chunks_by_doc[doc_id][:limit_per_document]
+
+    return dict(chunks_by_doc)
+
+
+def _table_result_item(row):
+    return {
+        "table_id": str(row.table_id),
+        "document_id": str(row.document_id),
+        "table_index": row.table_index,
+        "table_number": row.table_number,
+        "table_title": row.table_title,
+        "section_title": row.section_title,
+        "parent_section_title": row.parent_section_title,
+        "page_start": row.page_start,
+        "page_end": row.page_end,
+        "column_headers": row.column_headers,
+        "table_data": row.table_data,
+        "raw_table_data": row.raw_table_data,
+        "table_text": row.table_text,
+        "footnotes": row.footnotes,
+        "page_fragments": row.page_fragments,
+        "coordinates": row.coordinates,
+        "title": row.title,
+        "abstract": row.abstract,
+        "authors": row.authors,
+        "published_date": row.published_date,
+        "source_name": row.source_name,
+        "source_url": row.source_url,
+        "pdf_url": row.pdf_url,
+        "file_path": row.file_path,
+        "original_filename": row.original_filename,
+    }
+
+
+def get_document_tables(document_ids):
+    """Fetch all stored tables for the given documents, grouped by document_id."""
+    if not document_ids:
+        return {}
+
+    statement = (
+        select(*_table_columns())
+        .join(Document, DocumentTable.document_id == Document.id)
+        .where(DocumentTable.document_id.in_(list(document_ids)))
+        .order_by(DocumentTable.document_id, DocumentTable.table_index.asc())
+    )
+    with SessionLocal() as session:
+        rows = session.execute(statement).all()
+
+    tables_by_doc = defaultdict(list)
+    for row in rows:
+        doc_id = str(row.document_id)
+        tables_by_doc[doc_id].append(_table_result_item(row))
+
+    return dict(tables_by_doc)

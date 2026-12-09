@@ -72,6 +72,12 @@ def normalize_source_name(source_name):
     )
 
 
+def _is_bibliography_table(table):
+    """Return True if the table belongs to a References / Bibliography section."""
+    section = str(table.get("section_title") or "").strip().lower()
+    return section in {"references", "bibliography"}
+
+
 def _score_document_headers(query, grouped_documents):
     """Score title + abstract/summary fallback once per candidate document."""
     if not grouped_documents:
@@ -244,7 +250,11 @@ def search_research_papers(
         qualified_doc_ids.add(doc_id_str)
 
         document_tables = sorted(
-            grouped_tables.get(document_id, []),
+            (
+                table
+                for table in grouped_tables.get(document_id, [])
+                if not _is_bibliography_table(table)
+            ),
             key=lambda table: table.get("table_reranker_score", float("-inf")),
             reverse=True,
         )
@@ -292,6 +302,22 @@ def search_research_papers(
             ][:tables_per_document],
         })
 
+    # Drop tangentially matching documents (negative header reranker score)
+    # when stronger topical matches exist, so off-topic papers do not pollute
+    # broad queries.
+    header_scored = [
+        d for d in document_results
+        if d.get("document_header_reranker_score") is not None
+    ]
+    if header_scored and any(
+        d.get("document_header_reranker_score", 0) >= 0 for d in header_scored
+    ):
+        document_results = [
+            d for d in document_results
+            if d.get("document_header_reranker_score") is None
+            or d.get("document_header_reranker_score", 0) >= 0
+        ]
+
     document_results.sort(
         key=lambda document: (
             document.get("document_relevance_score")
@@ -315,6 +341,7 @@ def search_research_papers(
             table
             for table in table_results
             if _is_relevant_table(table, final_doc_ids)
+            and not _is_bibliography_table(table)
         ),
         key=lambda table: table.get("table_reranker_score", float("-inf")),
         reverse=True,
