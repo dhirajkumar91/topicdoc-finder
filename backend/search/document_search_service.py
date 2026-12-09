@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 
 from search.semantic_search_service import search_document_content
+from search.cross_encoder_reranker import rerank_chunks, rerank_tables
 from database.search_repository import get_original_pages_for_chunks
 
 
@@ -55,8 +56,14 @@ def _valid_offset(value):
 
 
 def _merge_page_ranges(source_spans):
-    """Merge overlapping or adjacent source ranges on the same page."""
+    """
+    Merge overlapping or closely adjacent source ranges on the same page.
 
+    A gap of up to two characters is allowed to preserve normal line breaks
+    and blank-line separators between consecutive paragraph lines.
+
+    Larger gaps remain separate, including gaps caused by excluded tables.
+    """
     ranges_by_page = defaultdict(list)
 
     for span in source_spans or []:
@@ -78,12 +85,15 @@ def _merge_page_ranges(source_spans):
         ):
             continue
 
-        ranges_by_page[page_number].append((page_start, page_end))
+        ranges_by_page[page_number].append(
+            (page_start, page_end)
+        )
 
     merged_ranges = []
 
     for page_number, ranges in ranges_by_page.items():
         ranges.sort(key=lambda item: (item[0], item[1]))
+
         current_start = None
         current_end = None
 
@@ -92,12 +102,15 @@ def _merge_page_ranges(source_spans):
                 current_start, current_end = start, end
                 continue
 
-            if start <= current_end:
+            # Merge overlapping ranges and ranges separated by
+            # normal PDF line breaks.
+            if start - current_end <= 2:
                 current_end = max(current_end, end)
             else:
                 merged_ranges.append(
                     (page_number, current_start, current_end)
                 )
+
                 current_start, current_end = start, end
 
         if current_start is not None:
@@ -105,8 +118,10 @@ def _merge_page_ranges(source_spans):
                 (page_number, current_start, current_end)
             )
 
-    return sorted(merged_ranges, key=lambda item: (item[0], item[1]))
-
+    return sorted(
+        merged_ranges,
+        key=lambda item: (item[0], item[1]),
+    )
 
 def _normalize_bbox(box):
     """Normalize a PDF bounding box into x0/y0/x1/y1 coordinates."""
@@ -395,6 +410,100 @@ def _build_passage_blocks(content, source_start=0):
     return blocks
 
 
+
+# These sections can contain matching words without providing research evidence.
+# They are excluded from passage reranking and document qualification.
+_NON_EVIDENTIARY_SECTION_PATTERNS = (
+    r"references?",
+    r"bibliograph(?:y|ies)",
+    r"acknowledg(?:e)?ments?",
+    r"author contributions?",
+    r"conflicts? of interest",
+    r"competing interests?",
+    r"funding(?: information)?",
+    r"data availability",
+    r"ethics(?: statement| approval)?",
+    r"declarations?",
+)
+
+
+
+def _normalize_section_label(value):
+    """Normalize a section heading for reliable section-type checks."""
+
+    if not isinstance(value, str):
+        return ""
+
+    normalized = value.strip().lower()
+    normalized = re.sub(r"^\s*\d+(?:\.\d+)*\.?\s*", "", normalized)
+    normalized = re.sub(r"[\s:.\-–—]+$", "", normalized)
+    normalized = re.sub(r"\s+", " ", normalized)
+    return normalized
+
+
+def _is_non_evidentiary_chunk(chunk):
+    """Return True when a chunk belongs to references or administrative matter."""
+
+    section_values = (
+        chunk.get("section_title"),
+        chunk.get("parent_section_title"),
+    )
+
+    for value in section_values:
+        heading = _normalize_section_label(value)
+        if not heading:
+            continue
+
+        if any(
+            re.match(rf"^{pattern}(?:\b|$)", heading, flags=re.IGNORECASE)
+            for pattern in _NON_EVIDENTIARY_SECTION_PATTERNS
+        ):
+            return True
+
+    return False
+
+
+def _filter_evidence_chunks(chunks):
+    """Remove non-evidentiary sections before cross-encoder reranking."""
+
+    return [
+        chunk
+        for chunk in chunks
+        if isinstance(chunk, dict) and not _is_non_evidentiary_chunk(chunk)
+    ]
+
+
+def _document_reranker_score(chunks):
+    """
+    Aggregate the strongest passage evidence from a document.
+
+    The best passage remains important, but it cannot determine the entire
+    document ranking by itself. The mean of up to the three strongest passage
+    scores contributes as supporting evidence.
+
+    This is a ranking score, not a probability or a relevance threshold.
+    """
+    scores = sorted(
+        (
+            float(chunk["reranker_score"])
+            for chunk in chunks
+            if isinstance(chunk.get("reranker_score"), (int, float))
+            and not isinstance(chunk.get("reranker_score"), bool)
+        ),
+        reverse=True,
+    )
+
+    if not scores:
+        return None
+
+    strongest = scores[0]
+    supporting_scores = scores[:3]
+    supporting_mean = sum(supporting_scores) / len(supporting_scores)
+
+    return (0.6 * strongest) + (0.4 * supporting_mean)
+
+
+
 def _chunk_rank_score(chunk):
     """
     Return the score used to order hybrid-retrieved chunks.
@@ -404,7 +513,7 @@ def _chunk_rank_score(chunk):
     results and legacy chunks.
     """
 
-    for field in ("hybrid_score", "relevance_score", "similarity_score"):
+    for field in ("reranker_score", "hybrid_score", "relevance_score", "similarity_score"):
         value = chunk.get(field)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
@@ -422,6 +531,9 @@ def _passage_ranking_fields(chunk):
         "hybrid_rank": chunk.get("hybrid_rank"),
         "semantic_rank": chunk.get("semantic_rank"),
         "lexical_rank": chunk.get("lexical_rank"),
+        "reranker_score": chunk.get("reranker_score"),
+        "reranker_rank": chunk.get("reranker_rank"),
+        "ranking_stage": chunk.get("ranking_stage"),
     }
 
 
@@ -618,7 +730,9 @@ def get_original_passages(chunks, original_pages, document_tables=None):
     return sorted(
         passages_by_source.values(),
         key=lambda passage: (
-            passage.get("hybrid_score")
+            passage.get("reranker_score")
+            if passage.get("reranker_score") is not None
+            else passage.get("hybrid_score")
             if passage.get("hybrid_score") is not None
             else passage.get("relevance_score")
             if passage.get("relevance_score") is not None
@@ -638,7 +752,7 @@ def search_research_papers(
 ):
     """Search document passages and tables independently.
 
-    Semantic chunks identify relevant source ranges and rank documents.
+    Semantic chunks identify source ranges; multiple reranked passages contribute to document ranking.
     Original PDF page records provide displayed passage content.
     Structured table records provide supporting tables.
 
@@ -679,7 +793,26 @@ def search_research_papers(
     )
 
     chunk_results = search_results.get("chunks", [])
+    # References and administrative sections must not qualify a paper merely
+    # because they repeat query terms.
+    chunk_results = _filter_evidence_chunks(chunk_results)
+
+    # RRF has already combined semantic and lexical retrieval. Rerank only
+    # the top 50 fused evidence-bearing passage candidates; tables remain
+    # on their independent retrieval path.
+    chunk_results = rerank_chunks(
+        query=query.strip(),
+        candidates=chunk_results,
+        top_k=50,
+    )
     table_results = search_results.get("tables", [])
+    # Tables have a separate relevance path: evaluate their paper context,
+    # section, title, and structured table text against the user's query.
+    table_results = rerank_tables(
+        query=query.strip(),
+        candidates=table_results,
+        top_k=50,
+    )
 
     # Retrieve canonical original PDF pages corresponding to matched chunks.
     original_pages = get_original_pages_for_chunks(chunk_results)
@@ -696,6 +829,7 @@ def search_research_papers(
     for table in table_results:
         grouped_tables[table["document_id"]].append(table)
 
+
     document_results = []
 
     for document_id, chunks in grouped_documents.items():
@@ -709,7 +843,7 @@ def search_research_papers(
         document_tables = grouped_tables.get(document_id, [])
 
         document_tables.sort(
-            key=lambda table: table["similarity_score"],
+            key=lambda table: table.get("table_reranker_score", float("-inf")),
             reverse=True,
         )
 
@@ -721,8 +855,13 @@ def search_research_papers(
             document_tables=document_tables,
         )
 
+        document_relevance_score = _document_reranker_score(chunks)
+
         document_result = {
             "document_id": str(document_id),
+            # Aggregated from multiple top passages; this is a ranking score,
+            # not a calibrated probability.
+            "document_relevance_score": document_relevance_score,
             "title": get_fallback_title(best_chunk),
             "abstract": best_chunk.get("abstract"),
             "authors": best_chunk.get("authors") or [],
@@ -740,6 +879,9 @@ def search_research_papers(
                 best_chunk.get("relevance_score", 0.0),
             ),
             "hybrid_score": best_chunk.get("hybrid_score", 0.0),
+            "reranker_score": best_chunk.get("reranker_score"),
+            "reranker_rank": best_chunk.get("reranker_rank"),
+            "ranking_stage": best_chunk.get("ranking_stage"),
             "relevance_score": best_chunk.get("relevance_score"),
             "hybrid_rank": best_chunk.get("hybrid_rank"),
             "semantic_rank": best_chunk.get("semantic_rank"),
@@ -755,11 +897,14 @@ def search_research_papers(
 
         document_results.append(document_result)
 
-    # Rank documents using the best hybrid-ranked passage, not the
-    # original cosine score alone.
+    # Rank documents using evidence aggregated from their strongest passages.
     document_results.sort(
         key=lambda document: (
-            document.get("hybrid_score")
+            document.get("document_relevance_score")
+            if document.get("document_relevance_score") is not None
+            else document.get("reranker_score")
+            if document.get("reranker_score") is not None
+            else document.get("hybrid_score")
             if document.get("hybrid_score") is not None
             else document.get("relevance_score")
             if document.get("relevance_score") is not None
@@ -768,10 +913,10 @@ def search_research_papers(
         reverse=True,
     )
 
-    # Keep independent table ranking.
+    # Keep table results independently ranked by cross-encoder evidence.
     relevant_tables = sorted(
         table_results,
-        key=lambda table: table["similarity_score"],
+        key=lambda table: table.get("table_reranker_score", float("-inf")),
         reverse=True,
     )
 

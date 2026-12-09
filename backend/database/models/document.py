@@ -55,6 +55,7 @@ class Document(Base):
             "coalesce(title, '') || ' ' || coalesce(abstract, ''))",
             persisted=True,
         ),
+        nullable=False,
     )
 
     authors: Mapped[list[str] | None] = mapped_column(

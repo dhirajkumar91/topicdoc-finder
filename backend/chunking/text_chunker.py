@@ -1,5 +1,5 @@
 import re
-
+from pdf_processing.heading_utils import normalize_section_heading
 
 # Configurable top-level headings.
 # These headings start a new parent section.
@@ -8,20 +8,32 @@ TOP_LEVEL_HEADINGS = {
     "introduction",
     "results",
     "discussion",
+    "conclusion",
+    "conclusions",
+    "literature review",
+    "related work",
+    "background",
+    "limitations",
+    "future work",
     "material and methods",
     "materials and methods",
     "methods",
     "methodology",
+    "experimental results",
+    "results and discussion",
     "acknowledgements",
     "acknowledgments",
+    "appendix",
+    "appendices",
+    "supplementary materials",
     "references",
     "bibliography",
 }
 
 
 def normalize_heading(text):
-    """Normalize heading text for reliable comparison."""
-    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+    """Normalize heading text, including numbering and punctuation."""
+    return normalize_section_heading(text)
 
 
 def _trim_line_record(line):
@@ -102,24 +114,33 @@ def split_into_sections(pages, headings, text_lines=None):
     if text_lines is None:
         text_lines = _fallback_lines_from_pages(pages)
 
-    heading_keys = {
-        (
-            heading["page_number"],
-            heading.get("text_start"),
-            heading.get("text_end"),
-        )
-        for heading in headings
-        if heading.get("text_start") is not None
-        and heading.get("text_end") is not None
-    }
-
-    # Offset-based matching is authoritative. Text matching is retained for
-    # compatibility with older heading records that do not carry offsets.
+    heading_keys = set()
     heading_lookup = {}
+    legacy_heading_lookup = {}
+
+    # Keep a title lookup for every heading, but use text-only matching solely
+    # for records that do not have source offsets. This allows newer
+    # offset-aware records and older legacy records to coexist safely.
     for heading in headings:
-        heading_lookup.setdefault(
-            normalize_heading(heading["text"]), heading["text"]
-        )
+        normalized_title = normalize_heading(heading.get("text", ""))
+        if not normalized_title:
+            continue
+
+        heading_lookup.setdefault(normalized_title, heading["text"])
+
+        text_start = heading.get("text_start")
+        text_end = heading.get("text_end")
+
+        if text_start is not None and text_end is not None:
+            heading_keys.add((
+                heading["page_number"],
+                text_start,
+                text_end,
+            ))
+        else:
+            legacy_heading_lookup.setdefault(
+                normalized_title, heading["text"]
+            )
 
     current_section_title = None
     current_parent_title = None
@@ -212,8 +233,8 @@ def split_into_sections(pages, headings, text_lines=None):
             item["source_line_text_end"],
         ) in heading_keys
 
-        if not is_detected_heading and not heading_keys:
-            is_detected_heading = normalized_line in heading_lookup
+        if not is_detected_heading:
+            is_detected_heading = normalized_line in legacy_heading_lookup
 
         if is_detected_heading:
             save_section()
@@ -390,7 +411,7 @@ def chunk_sections(
 
         if (
             not include_references
-            and normalize_heading(section_title)
+            and normalize_section_heading(section_title)
             in {"references", "bibliography"}
         ):
             continue

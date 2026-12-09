@@ -1,5 +1,5 @@
-
 from datetime import datetime, timezone
+import math
 
 from pdf_processing.pdf_extractor import process_pdf
 
@@ -19,6 +19,98 @@ from database.document_repository import (
     update_document_processing_status,
     claim_document_for_processing,
 )
+
+
+
+def _valid_bbox(coordinates):
+    """Return a normalized PDF bounding box, or None when it is unavailable."""
+    if not isinstance(coordinates, dict):
+        return None
+
+    try:
+        x0 = float(coordinates["x0"])
+        y0 = float(coordinates["y0"])
+        x1 = float(coordinates["x1"])
+        y1 = float(coordinates["y1"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    if not all(math.isfinite(value) for value in (x0, y0, x1, y1)):
+        return None
+
+    if x1 <= x0 or y1 <= y0:
+        return None
+
+    return x0, y0, x1, y1
+
+
+def _filter_table_text_lines(text_lines, tables, minimum_overlap=0.5):
+    """
+    Return paragraph lines after excluding lines substantially inside tables.
+
+    The original text_lines collection and its records are never modified.
+    A line is excluded only when:
+    - it belongs to the same page as an extracted table;
+    - its center lies inside the table bounding box; and
+    - at least minimum_overlap of its own bounding-box area intersects
+      the table.
+
+    Lines without usable geometry are retained to avoid losing source text.
+    """
+    if not text_lines or not tables:
+        return list(text_lines or []), 0
+
+    tables_by_page = {}
+
+    for table in tables:
+        page_number = table.get("page_number", table.get("page_start"))
+        table_bbox = _valid_bbox(table.get("coordinates"))
+
+        if page_number is None or table_bbox is None:
+            continue
+
+        tables_by_page.setdefault(page_number, []).append(table_bbox)
+
+    paragraph_lines = []
+    excluded_count = 0
+
+    for line in text_lines:
+        line_bbox = _valid_bbox(line.get("coordinates"))
+        page_number = line.get("page_number")
+
+        if line_bbox is None or page_number not in tables_by_page:
+            paragraph_lines.append(line)
+            continue
+
+        lx0, ly0, lx1, ly1 = line_bbox
+        line_area = (lx1 - lx0) * (ly1 - ly0)
+        line_center_x = (lx0 + lx1) / 2
+        line_center_y = (ly0 + ly1) / 2
+
+        overlaps_table = False
+
+        for tx0, ty0, tx1, ty1 in tables_by_page[page_number]:
+            intersection_width = max(0.0, min(lx1, tx1) - max(lx0, tx0))
+            intersection_height = max(0.0, min(ly1, ty1) - max(ly0, ty0))
+            intersection_area = intersection_width * intersection_height
+
+            overlap_ratio = intersection_area / line_area
+
+            center_inside_table = (
+                tx0 <= line_center_x <= tx1
+                and ty0 <= line_center_y <= ty1
+            )
+
+            if center_inside_table and overlap_ratio >= minimum_overlap:
+                overlaps_table = True
+                break
+
+        if overlaps_table:
+            excluded_count += 1
+        else:
+            paragraph_lines.append(line)
+
+    return paragraph_lines, excluded_count
 
 
 def process_document(document_id, file_path, progress_callback=None):
@@ -115,11 +207,27 @@ def process_document(document_id, file_path, progress_callback=None):
             total_tables=len(tables),
         )
 
-        # Step 3: Split extracted content into sections.
+        # Step 3: Exclude table-body lines from paragraph sectioning.
+        # Keep the original extracted text_lines untouched: they are still
+        # persisted with DocumentPage and remain the canonical extraction data.
+        paragraph_text_lines, excluded_table_line_count = (
+            _filter_table_text_lines(
+                text_lines=text_lines,
+                tables=tables,
+            )
+        )
+
+        print(
+            f"Paragraph lines retained: {len(paragraph_text_lines)}; "
+            f"table-overlapping lines excluded: {excluded_table_line_count}"
+        )
+
+        # Only the filtered copy is used to construct paragraph sections.
+        # Source offsets still refer to the unchanged canonical page text.
         sections = split_into_sections(
             pages=pages,
             headings=headings,
-            text_lines=text_lines,
+            text_lines=paragraph_text_lines,
         )
 
         print(f"Sections generated: {len(sections)}")
@@ -127,7 +235,13 @@ def process_document(document_id, file_path, progress_callback=None):
         report_progress(
             "Section generation",
             20,
-            f"Generated {len(sections)} sections",
+            (
+                f"Generated {len(sections)} sections from "
+                f"{len(paragraph_text_lines)} paragraph lines; "
+                f"excluded {excluded_table_line_count} table-overlapping lines"
+            ),
+            paragraph_line_count=len(paragraph_text_lines),
+            excluded_table_line_count=excluded_table_line_count,
         )
 
         # Step 4: Generate text chunks.
