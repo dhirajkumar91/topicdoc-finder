@@ -8,6 +8,7 @@ import UserLayout from './layouts/UserLayout'
 import PaperAnalysis from './pages/PaperAnalysis'
 import PaperGapAnalyzer from './pages/PaperGapAnalyzer'
 import CrossPaperAnalysis from './pages/CrossPaperAnalysis'
+import ProjectWorkspace from './pages/ProjectWorkspace'
 
 function App() {
   return (
@@ -19,6 +20,7 @@ function App() {
           <Route path="/paper-analysis" element={<PaperAnalysis />} />
           <Route path="/paper-gap-analyzer" element={<PaperGapAnalyzer />} />
           <Route path="/cross-paper-analysis" element={<CrossPaperAnalysis />} />
+          <Route path="/projects/:projectId" element={<ProjectWorkspace />} />
         </Route>
 
         {/* Admin workspace */}
