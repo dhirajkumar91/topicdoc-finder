@@ -2,9 +2,13 @@
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
+import pytest
+
 from database.models import Document
 from database.session import SessionLocal
 from database.document_repository import recover_stale_documents
+
+pytestmark = pytest.mark.integration
 
 
 DOCUMENT_ID = UUID("a389eb78-80f1-4e1a-b2ef-5bc7c3af3bb2")

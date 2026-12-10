@@ -1,7 +1,7 @@
 
 import API_BASE_URL from "./api"
 
-export async function discoverResearch(query, maxResultsPerSource = 5) {
+export async function discoverResearch(query, maxResultsPerSource = 10) {
   const response = await fetch(`${API_BASE_URL}/api/discovery/`, {
     method: 'POST',
     headers: {

@@ -97,7 +97,7 @@ export default function UserLayout() {
 
   useEffect(() => {
     setIsMobileOpen(false)
-  }, [location.pathname])
+  }
 
   useEffect(() => {
     if (!isMobileOpen) return undefined
@@ -193,10 +193,11 @@ export default function UserLayout() {
         id="user-sidebar"
         aria-label="User navigation"
         style={{ '--sidebar-width': `${sidebarWidth}px` }}
-        className={`fixed inset-y-0 left-0 z-50 flex w-72 flex-col overflow-hidden border-r border-slate-200 bg-white shadow-xl transition-[width,transform] duration-200 ease-out md:relative md:z-auto md:w-[var(--sidebar-width)] md:translate-x-0 md:shadow-none ${
+        className={`fixed inset-y-0 left-0 z-50 flex h-screen h-dvh shrink-0 w-72 flex-col overflow-hidden border-r border-slate-200 bg-white shadow-xl transition-[width,transform] duration-200 ease-out md:relative md:z-auto md:w-[var(--sidebar-width)] md:translate-x-0 md:shadow-none ${
           isMobileOpen ? 'translate-x-0' : '-translate-x-full'
         } ${isResizing ? 'md:select-none md:transition-none' : ''}`}
       >
+        {/* Pinned top section: brand header */}
         <div className={`flex h-16 shrink-0 items-center border-b border-slate-200 ${
           isCompact ? 'justify-center px-2' : 'gap-3 px-5'
         }`}>
@@ -214,7 +215,8 @@ export default function UserLayout() {
           </button>
         </div>
 
-        <nav className={`flex-1 overflow-x-hidden overflow-y-auto py-6 ${isCompact ? 'px-2' : 'px-3'}`}>
+        {/* Scrollable middle section: navigation (only this area scrolls) */}
+        <nav className={`flex-1 min-h-0 overflow-x-hidden overflow-y-auto py-6 ${isCompact ? 'px-2' : 'px-3'}`}>
           {!isCompact && (
             <p className="mb-3 whitespace-nowrap px-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
               Workspace
@@ -289,7 +291,8 @@ export default function UserLayout() {
           </div>
         </nav>
 
-        <div className={`mt-auto shrink-0 border-t border-slate-200 py-3 ${isCompact ? 'px-2' : 'px-3'}`}>
+        {/* Pinned bottom section: footer actions */}
+        <div className={`shrink-0 border-t border-slate-200 py-3 ${isCompact ? 'px-2' : 'px-3'}`}>
           <div
             className={`rounded-xl border border-slate-200 bg-slate-50 p-3 ${
               isCompact ? 'flex justify-center border-0 bg-transparent p-0' : ''

@@ -1,5 +1,32 @@
 from search.deduplication import deduplicate_papers
+from search.discovery_relevance import rank_and_filter_papers
 from metadata.sources.registry import create_default_registry
+
+
+DEFAULT_MAX_RESULTS_PER_SOURCE = 10
+MAX_RESULTS_PER_SOURCE = 25
+
+
+def effective_per_source_limit(max_results=None) -> int:
+    """Resolve the per-source fetch limit sent to every source adapter.
+
+    A caller/UI supplied value is respected (clamped to the supported
+    1..25 range); when it is missing or unusable the default of 10 per
+    source is used, giving six sources a candidate pool large enough
+    to yield roughly 20-25 deduplicated, relevant results.
+    """
+    if max_results is None:
+        return DEFAULT_MAX_RESULTS_PER_SOURCE
+
+    try:
+        requested = int(max_results)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_RESULTS_PER_SOURCE
+
+    if requested < 1:
+        return DEFAULT_MAX_RESULTS_PER_SOURCE
+
+    return min(requested, MAX_RESULTS_PER_SOURCE)
 
 
 class SearchOrchestrator:
@@ -7,9 +34,11 @@ class SearchOrchestrator:
     def __init__(self):
         self.registry = create_default_registry()
 
-    def search(self, topic: str, max_results: int = 10) -> dict:
+    def search(self, topic: str, max_results: int = DEFAULT_MAX_RESULTS_PER_SOURCE) -> dict:
         if not topic or not topic.strip():
             raise ValueError("Search topic cannot be empty.")
+
+        fetch_limit = effective_per_source_limit(max_results)
 
         papers = []
         errors = {}
@@ -20,7 +49,7 @@ class SearchOrchestrator:
             try:
                 source_results = adapter.search(
                     topic=topic,
-                    max_results=max_results
+                    max_results=fetch_limit
                 )
 
                 for paper in source_results:
@@ -33,7 +62,9 @@ class SearchOrchestrator:
 
         unique_papers = deduplicate_papers(papers)
 
+        ranked_papers = rank_and_filter_papers(unique_papers, topic)
+
         return {
-            "papers": unique_papers,
+            "papers": ranked_papers,
             "errors": errors
         }

@@ -4,8 +4,9 @@ import math
 from pdf_processing.pdf_extractor import process_pdf
 
 from chunking.text_chunker import (
-    split_into_sections,
     chunk_sections,
+    filter_running_headers_and_footers,
+    split_into_sections,
 )
 
 from embeddings.batch_processor import (
@@ -207,14 +208,19 @@ def process_document(document_id, file_path, progress_callback=None):
             total_tables=len(tables),
         )
 
-        # Step 3: Exclude table-body lines from paragraph sectioning.
-        # Keep the original extracted text_lines untouched: they are still
-        # persisted with DocumentPage and remain the canonical extraction data.
+        # Step 3: Exclude table-body lines and repeated running headers/footers
+        # from paragraph sectioning. Keep the original extracted text_lines
+        # untouched: they are still persisted with DocumentPage and remain
+        # the canonical extraction data.
         paragraph_text_lines, excluded_table_line_count = (
             _filter_table_text_lines(
                 text_lines=text_lines,
                 tables=tables,
             )
+        )
+        paragraph_text_lines = filter_running_headers_and_footers(
+            paragraph_text_lines,
+            pages=pages,
         )
 
         print(

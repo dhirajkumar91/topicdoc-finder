@@ -1,5 +1,11 @@
 import re
-from pdf_processing.heading_utils import normalize_section_heading
+from pdf_processing.heading_utils import (
+    is_boilerplate_heading_candidate,
+    is_non_evidentiary_heading,
+    is_reference_heading,
+    normalize_section_heading,
+)
+from search.evidence_filtering import is_low_quality_chunk
 
 # Configurable top-level headings.
 # These headings start a new parent section.
@@ -394,11 +400,51 @@ def _source_spans_for_chunk(section, chunk_start, chunk_end):
     return result
 
 
+def filter_running_headers_and_footers(text_lines, pages=None):
+    """Exclude repeated page headers/footers and journal boilerplate from chunking lines.
+
+    Canonical DocumentPage text and original line records are never mutated.
+    """
+    if not text_lines:
+        return []
+
+    normalized_pages = {}
+    for line in text_lines:
+        text = re.sub(r"\s+", " ", str(line.get("text", ""))).strip()
+        if not text:
+            continue
+        page_num = line.get("page_number")
+        # Track short header/footer candidates across distinct pages.
+        if len(text) <= 140:
+            normalized_key = re.sub(r"\b\d+\b", "#", text.lower())
+            normalized_pages.setdefault(normalized_key, set()).add(page_num)
+
+    total_pages = len(pages) if pages else len({line.get("page_number") for line in text_lines})
+    repeated_threshold = max(3, int(total_pages * 0.5)) if total_pages >= 3 else 999
+
+    retained = []
+    for line in text_lines:
+        raw_text = str(line.get("text", "")).strip()
+        if not raw_text:
+            continue
+        if is_boilerplate_heading_candidate(raw_text) and len(raw_text) <= 180:
+            continue
+        if len(raw_text) <= 140:
+            normalized_key = re.sub(r"\b\d+\b", "#", re.sub(r"\s+", " ", raw_text).lower())
+            if len(normalized_pages.get(normalized_key, set())) >= repeated_threshold:
+                continue
+        retained.append(line)
+
+    return retained
+
+
 def chunk_sections(
     sections,
     chunk_size=1200,
     overlap=200,
     include_references=False,
+    include_non_evidentiary=False,
+    filter_noise=True,
 ):
     """
     Convert sections into overlapping chunks while retaining exact source
@@ -409,11 +455,10 @@ def chunk_sections(
     for section in sections:
         section_title = section["section_title"]
 
-        if (
-            not include_references
-            and normalize_section_heading(section_title)
-            in {"references", "bibliography"}
-        ):
+        if not include_references and is_reference_heading(section_title):
+            continue
+
+        if not include_non_evidentiary and is_non_evidentiary_heading(section_title):
             continue
 
         text_chunks = _chunk_text_with_offsets(
@@ -422,7 +467,11 @@ def chunk_sections(
             overlap=overlap,
         )
 
-        for chunk_number, chunk in enumerate(text_chunks, start=1):
+        section_chunk_number = 0
+        for chunk in text_chunks:
+            if filter_noise and is_low_quality_chunk({"content": chunk["content"]}):
+                continue
+            section_chunk_number += 1
             chunk_start = chunk["content_start"]
             chunk_end = chunk["content_end"]
 
@@ -458,7 +507,7 @@ def chunk_sections(
 
             document_chunks.append({
                 "chunk_index": len(document_chunks) + 1,
-                "section_chunk_index": chunk_number,
+                "section_chunk_index": section_chunk_number,
                 "section_title": section_title,
                 "parent_section_title": section["parent_section_title"],
                 "page_start": source_pages[0],
