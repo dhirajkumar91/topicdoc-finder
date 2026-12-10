@@ -27,10 +27,11 @@ export default function ResearchDiscovery() {
   const [downloadSummary, setDownloadSummary] = useState(null);
   const [searched, setSearched] = useState(false);
   const [expandedAbstracts, setExpandedAbstracts] = useState({});
-  const [maxResults, setMaxResults] = useState(5);
+  const [maxResults, setMaxResults] = useState(10);
   const [selectedPapers, setSelectedPapers] = useState([]);
   const [manualUploadLoading, setManualUploadLoading] = useState({});
   const [manualUploadResults, setManualUploadResults] = useState({});
+  const [sourceErrors, setSourceErrors] = useState({});
 
   const handleManualUpload = async (file, paper, index) => {
     if (!file) return;
@@ -82,10 +83,12 @@ export default function ResearchDiscovery() {
     setManualUploadResults({});
     setDownloadError("");
     setDownloadSummary(null);
+    setSourceErrors({});
 
     try {
       const data = await discoverResearch(query.trim(), maxResults);
       setPapers(data.results || []);
+      setSourceErrors(data.source_errors || {});
     } catch (err) {
       setError(err.message || "Research discovery failed.");
     } finally {
@@ -139,6 +142,21 @@ export default function ResearchDiscovery() {
       setSelectedPapers(papers.map((_, index) => index));
     }
   };
+
+  const hasDirectPdf = (paper) =>
+    Boolean(paper?.pdf_url && String(paper.pdf_url).trim());
+
+  const downloadableIndexes = papers
+    .map((paper, index) => (hasDirectPdf(paper) ? index : null))
+    .filter((index) => index !== null);
+
+  const selectDownloadable = () => {
+    setSelectedPapers(downloadableIndexes);
+  };
+
+  const sourceErrorEntries = Object.entries(sourceErrors || {}).filter(
+    ([, message]) => Boolean(message && String(message).trim())
+  );
 
   const getSourceNames = (paper) => {
     if (Array.isArray(paper.sources)) {
@@ -225,6 +243,7 @@ export default function ResearchDiscovery() {
                 <option value={10}>10</option>
                 <option value={15}>15</option>
                 <option value={20}>20</option>
+                <option value={25}>25</option>
               </select>
             </div>
           </div>
@@ -242,6 +261,24 @@ export default function ResearchDiscovery() {
       {downloadError && (
         <div className="mb-6 p-4 border border-red-200 bg-red-50 rounded-xl text-sm text-red-600">
           {downloadError}
+        </div>
+      )}
+
+      {/* Source Errors (non-intrusive notice, e.g. rate-limited sources) */}
+      {sourceErrorEntries.length > 0 && (
+        <div className="mb-6 p-4 border border-amber-200 bg-amber-50 rounded-xl text-sm text-amber-800">
+          <p className="font-medium">
+            Some sources were unavailable or rate-limited. Showing results
+            from the remaining sources.
+          </p>
+          <ul className="mt-2 space-y-1 text-amber-700">
+            {sourceErrorEntries.map(([source, message]) => (
+              <li key={source} className="break-words">
+                <span className="font-medium">{source}:</span>{" "}
+                {String(message)}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
@@ -365,6 +402,12 @@ export default function ResearchDiscovery() {
 
               <p className="text-sm text-slate-500 mt-1">
                 {papers.length} papers discovered
+                {downloadableIndexes.length > 0 && (
+                  <>
+                    {" · "}
+                    {downloadableIndexes.length} with direct PDF
+                  </>
+                )}
               </p>
             </div>
 
@@ -373,6 +416,15 @@ export default function ResearchDiscovery() {
               <span className="text-sm font-medium text-indigo-600">
                 {selectedPapers.length} selected
               </span>
+
+              <button
+                type="button"
+                onClick={selectDownloadable}
+                disabled={downloadLoading || downloadableIndexes.length === 0}
+                className="text-sm font-medium text-indigo-600 hover:text-indigo-800 transition disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Select Downloadable ({downloadableIndexes.length})
+              </button>
 
               <button
                 type="button"
@@ -464,19 +516,27 @@ export default function ResearchDiscovery() {
                     </div>
                   </div>
 
-                  {/* Sources */}
-                  {sources.length > 0 && (
-                    <div className="flex flex-wrap gap-2 mt-4">
-                      {sources.map((source, sourceIndex) => (
-                        <span
-                          key={sourceIndex}
-                          className="text-xs font-medium text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-full"
-                        >
-                          {source}
-                        </span>
-                      ))}
-                    </div>
-                  )}
+                  {/* Downloadability badge + Sources */}
+                  <div className="flex flex-wrap items-center gap-2 mt-4">
+                    {hasDirectPdf(paper) ? (
+                      <span className="text-xs font-medium text-green-700 bg-green-50 border border-green-200 px-2.5 py-1 rounded-full">
+                        PDF Available
+                      </span>
+                    ) : (
+                      <span className="text-xs font-medium text-slate-500 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-full">
+                        No Direct PDF
+                      </span>
+                    )}
+
+                    {sources.map((source, sourceIndex) => (
+                      <span
+                        key={sourceIndex}
+                        className="text-xs font-medium text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-full"
+                      >
+                        {source}
+                      </span>
+                    ))}
+                  </div>
 
                   {/* Abstract */}
                   {paper.abstract && (

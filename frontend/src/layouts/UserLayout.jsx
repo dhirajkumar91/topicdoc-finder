@@ -54,9 +54,11 @@ export default function UserLayout() {
     }
   }, [sidebarWidth])
 
-  useEffect(() => {
+  const [prevPathname, setPrevPathname] = useState(location.pathname)
+  if (location.pathname !== prevPathname) {
+    setPrevPathname(location.pathname)
     setIsMobileOpen(false)
-  }, [location.pathname])
+  }
 
   useEffect(() => {
     if (!isMobileOpen) return undefined
@@ -107,7 +109,7 @@ export default function UserLayout() {
   }
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-800">
+    <div className="flex h-screen h-dvh overflow-hidden bg-slate-50 text-slate-800">
       {isMobileOpen && (
         <button
           type="button"
@@ -121,10 +123,11 @@ export default function UserLayout() {
         id="user-sidebar"
         aria-label="User navigation"
         style={{ '--sidebar-width': `${sidebarWidth}px` }}
-        className={`fixed inset-y-0 left-0 z-50 flex w-72 flex-col overflow-hidden border-r border-slate-200 bg-white shadow-xl transition-[width,transform] duration-200 ease-out md:relative md:z-auto md:w-[var(--sidebar-width)] md:translate-x-0 md:shadow-none ${
+        className={`fixed inset-y-0 left-0 z-50 flex h-screen h-dvh shrink-0 w-72 flex-col overflow-hidden border-r border-slate-200 bg-white shadow-xl transition-[width,transform] duration-200 ease-out md:relative md:z-auto md:w-[var(--sidebar-width)] md:translate-x-0 md:shadow-none ${
           isMobileOpen ? 'translate-x-0' : '-translate-x-full'
         } ${isResizing ? 'md:select-none md:transition-none' : ''}`}
       >
+        {/* Pinned top section: brand header */}
         <div className={`flex h-16 shrink-0 items-center border-b border-slate-200 ${
           isCompact ? 'justify-center px-2' : 'gap-3 px-5'
         }`}>
@@ -146,7 +149,8 @@ export default function UserLayout() {
           </button>
         </div>
 
-        <nav className={`flex-1 overflow-x-hidden overflow-y-auto py-6 ${isCompact ? 'px-2' : 'px-3'}`}>
+        {/* Scrollable middle section: navigation (only this area scrolls) */}
+        <nav className={`flex-1 min-h-0 overflow-x-hidden overflow-y-auto py-6 ${isCompact ? 'px-2' : 'px-3'}`}>
           {!isCompact && (
             <p className="mb-3 whitespace-nowrap px-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
               Workspace
@@ -173,7 +177,8 @@ export default function UserLayout() {
           </NavLink>
         </nav>
 
-        <div className={`mt-auto shrink-0 border-t border-slate-200 py-3 ${isCompact ? 'px-2' : 'px-3'}`}>
+        {/* Pinned bottom section: footer actions */}
+        <div className={`shrink-0 border-t border-slate-200 py-3 ${isCompact ? 'px-2' : 'px-3'}`}>
           <div
             className={`rounded-xl border border-slate-200 bg-slate-50 p-3 ${
               isCompact ? 'flex justify-center border-0 bg-transparent p-0' : ''
@@ -214,7 +219,7 @@ export default function UserLayout() {
         </div>
       </aside>
 
-      <div className="flex min-h-screen min-w-0 flex-1 flex-col">
+      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex h-16 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4 sm:px-6 lg:px-8">
           <div className="flex min-w-0 items-center gap-3">
             <button
@@ -245,7 +250,7 @@ export default function UserLayout() {
           </div>
         </header>
 
-        <main className="min-w-0 flex-1 p-4 sm:p-6 lg:p-8">
+        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
           <Outlet />
         </main>
       </div>

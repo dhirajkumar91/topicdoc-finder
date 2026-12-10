@@ -7,6 +7,7 @@ from api.schemas.discovery import (
     DiscoveryRequest,
     DiscoveryResponse,
 )
+from search.discovery_relevance import rank_and_filter_papers
 from search.search_orchestrator import SearchOrchestrator
 
 
@@ -54,9 +55,17 @@ def discovery_endpoint(request: DiscoveryRequest):
             max_results=request.max_results_per_source,
         )
 
+        # Orchestrator already ranks/cleans merged papers; applying the
+        # same idempotent pass here keeps the endpoint contract correct
+        # regardless of the orchestrator implementation behind it.
+        ranked_papers = rank_and_filter_papers(
+            response["papers"],
+            request.query.strip(),
+        )
+
         papers = [
             serialize_paper(paper)
-            for paper in response["papers"]
+            for paper in ranked_papers
         ]
 
         return {
