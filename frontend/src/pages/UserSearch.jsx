@@ -1,20 +1,14 @@
 import { useState } from 'react'
 import {
   Search,
-  FileText,
   ChevronDown,
   ChevronUp,
   Loader2,
-  Database,
-  ExternalLink,
 } from 'lucide-react'
 import { searchKnowledgeBase } from '../services/searchService'
+import DocumentResultCard from '../components/DocumentResultCard'
+import ErrorBoundary from '../components/ErrorBoundary'
 import { getTableDetails } from '../services/tableDetailsService'
-
-function formatScore(score) {
-  if (typeof score !== 'number') return 'N/A'
-  return `${(score * 100).toFixed(1)}%`
-}
 
 
 function renderInlineEmphasis(text) {
@@ -613,7 +607,8 @@ export default function UserSearch() {
   const [query, setQuery] = useState('')
 
   const [results, setResults] = useState([])
-  const [totalResults, setTotalResults] = useState(0)
+  const [, setTotalResults] = useState(0)
+  const hasResults = results.length > 0
 
   const [relevantTables, setRelevantTables] = useState([])
 
@@ -792,414 +787,33 @@ export default function UserSearch() {
       {!loading && hasSearched && (
         <div className="space-y-10">
 
-          {/* Document results with their relevant tables displayed inline */}
-      <section>
-        <div className="mb-5">
-          <h2 className="text-lg font-semibold text-slate-800">
-            Relevant Research Documents
-          </h2>
-          <p className="text-sm text-slate-500 mt-1">
-            {totalResults} relevant {totalResults === 1 ? 'paper' : 'papers'} found
-          </p>
-        </div>
+          {/* Document results - clean two-block expandable view */}
+          {hasResults && (
+            <ErrorBoundary>
+            <section className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-lg font-semibold text-slate-800">Matching Documents</h2>
+                <p className="text-xs text-slate-500">{results.length} document{results.length !== 1 ? 's' : ''}</p>
+              </div>
+              <div className="space-y-4">
+                {results.map((paper) => (
+                  <DocumentResultCard
+                    key={paper.document_id}
+                    paper={paper}
+                    tables={relevantTables}
+                  />
+                ))}
+              </div>
+            </section>
+            </ErrorBoundary>
+          )}
 
-        {results.length > 0 ? (
-          <div className="space-y-5">
-            {results.map((paper) => {
-              const isExpanded = expandedPapers[paper.document_id]
-              const paperTables = relevantTables.filter(
-                (table) => table.document_id === paper.document_id
-              )
-              // Keep passage text exactly as returned from the original PDF.
-              // Tables are rendered separately below; do not edit passage evidence.
-              const passages = (paper.relevant_passages || []).filter((passage) => {
-                const hasBlocks = Array.isArray(passage.blocks) &&
-                  passage.blocks.some((block) =>
-                    block && typeof block.text === 'string' && block.text.trim()
-                  )
+          {!hasResults && !loading && !error && (
+            <div className="bg-white border border-slate-200 border-dashed rounded-2xl p-10 text-center">
+              <p className="text-sm text-slate-500">No matching documents found.</p>
+            </div>
+          )}
 
-                // New compact responses use structured blocks. Keep content as a
-                // fallback for legacy passages that do not have structured blocks.
-                return hasBlocks || (
-                  typeof passage.content === 'string' && passage.content.length > 0
-                )
-              })
-
-              const passageCount = passages.length
-
-              return (
-                <div
-                  key={paper.document_id}
-                  className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden"
-                >
-                  {/* Paper header */}
-                  <div className="p-6">
-                    <div className="flex items-start gap-4">
-                      <div className="h-11 w-11 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
-                        <FileText size={21} />
-                      </div>
-
-                      <div className="flex-1 min-w-0">
-                        <h3 className="text-lg font-semibold text-slate-900 leading-snug">
-                          {paper.title || 'Untitled Document'}
-                        </h3>
-
-                        <div className="flex flex-wrap items-center gap-3 mt-3">
-                          <span className="text-xs text-slate-500">
-                            {paper.source_name || 'Local Document'}
-                          </span>
-
-                          <span className="text-xs bg-emerald-50 text-emerald-700 px-2.5 py-1 rounded-full font-medium">
-                            Relevance {formatScore(paper.similarity_score)}
-                          </span>
-
-                          <span className="text-xs text-slate-400">
-                            {paper.retrieved_chunk_count} retrieved chunks
-                          </span>
-
-                          {paperTables.length > 0 && (
-                            <span className="text-xs bg-purple-50 text-purple-700 px-2.5 py-1 rounded-full font-medium">
-                              {paperTables.length} relevant {paperTables.length === 1 ? 'table' : 'tables'}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      {paper.pdf_url && (
-                        <a
-                          href={paper.pdf_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-2 shrink-0 text-sm font-medium text-indigo-600 hover:text-indigo-800 transition"
-                          aria-label={`Open PDF for ${paper.title || 'research paper'}`}
-                        >
-                          <ExternalLink size={16} />
-                          Open PDF
-                        </a>
-                      )}
-                    </div>
-
-                    {/* Expand button */}
-                    <button
-                      type="button"
-                      onClick={() => togglePaper(paper.document_id)}
-                      className="mt-5 flex items-center gap-2 text-sm font-medium text-indigo-600 hover:text-indigo-800 transition"
-                    >
-                      {isExpanded ? (
-                        <>
-                          <ChevronUp size={17} />
-                          Hide relevant content
-                        </>
-                      ) : (
-                        <>
-                          <ChevronDown size={17} />
-                          View relevant content ({passageCount} passages, {paperTables.length} tables)
-                        </>
-                      )}
-                    </button>
-                  </div>
-
-                  {/* Relevant passages and tables for this paper */}
-                  {isExpanded && (
-                    <div className="border-t border-slate-100 bg-slate-50 p-5 space-y-6">
-                      {/* Show explanatory passages first, then their structured tables. */}
-                      <section className="space-y-4">
-                        {(() => {
-                          return (
-                            <>
-                              {passages.length > 0 && (
-                                <div className="space-y-3">
-                                  <h4 className="text-sm font-semibold text-slate-800">
-                                    Relevant passages
-                                  </h4>
-
-                                  {passages.map((passage, index) => (
-                                    <article
-                                      key={`passage-${passage.chunk_id || index}`}
-                                      className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm"
-                                    >
-                                      <div className="flex flex-wrap items-center gap-2 mb-3">
-                                        <span className="text-xs font-semibold text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-md">
-                                          {passage.section_title || 'Section'}
-                                        </span>
-
-                                        {passage.parent_section_title && (
-                                          <span className="text-xs text-slate-500">
-                                            {passage.parent_section_title}
-                                          </span>
-                                        )}
-
-                                        {passage.page_start != null && (
-                                          <span className="text-xs text-slate-400">
-                                            Page {passage.page_start}
-                                            {passage.page_end !== passage.page_start
-                                              ? `–${passage.page_end}`
-                                              : ''}
-                                          </span>
-                                        )}
-
-                                        {passage.source_precision && (
-                                          <span
-                                            className={`text-xs px-2 py-1 rounded-md font-medium ${
-                                              passage.source_precision === 'exact'
-                                                ? 'bg-emerald-50 text-emerald-700'
-                                                : 'bg-amber-50 text-amber-700'
-                                            }`}
-                                            title={
-                                              passage.source_precision === 'exact'
-                                                ? 'Text is sliced using recorded source offsets.'
-                                                : 'Legacy page-level fallback; exact character offsets are unavailable.'
-                                            }
-                                          >
-                                            {passage.source_precision === 'exact'
-                                              ? 'Exact source range'
-                                              : 'Page-level source'}
-                                          </span>
-                                        )}
-
-                                        <span className="text-xs text-emerald-700 ml-auto">
-                                          {formatScore(passage.similarity_score)}
-                                        </span>
-                                      </div>
-
-                                      <div className="rounded-lg bg-white">
-                                        <PassageDisplay
-                                          passage={passage}
-                                          expanded={Boolean(expandedPassages[`${paper.document_id}-${passage.chunk_id || index}`])}
-                                          onToggle={() => togglePassage(`${paper.document_id}-${passage.chunk_id || index}`)}
-                                        />
-                                      </div>
-
-                                      {Array.isArray(passage.source_spans) &&
-                                        passage.source_spans.length > 0 && (
-                                          <details className="mt-3 border-t border-slate-100 pt-3">
-                                            <summary className="cursor-pointer text-xs font-medium text-slate-500 hover:text-slate-700">
-                                              View source-location details ({passage.source_spans.length} {passage.source_spans.length === 1 ? 'span' : 'spans'})
-                                            </summary>
-                                            <div className="mt-2 space-y-2">
-                                              {passage.source_spans.map((span, spanIndex) => (
-                                                <div
-                                                  key={`${span.page_number}-${span.page_text_start}-${spanIndex}`}
-                                                  className="rounded-lg bg-slate-50 border border-slate-100 px-3 py-2 text-xs text-slate-600"
-                                                >
-                                                  <div className="font-medium text-slate-700">
-                                                    Page {span.page_number}
-                                                  </div>
-                                                  <div className="mt-1">
-                                                    Character range: {span.page_text_start}–{span.page_text_end}
-                                                  </div>
-                                                  {span.block_number != null && (
-                                                    <div>Block: {span.block_number}</div>
-                                                  )}
-                                                  {span.line_number != null && (
-                                                    <div>Line: {span.line_number}</div>
-                                                  )}
-                                                  {span.coordinates != null && (
-                                                    <div>Page coordinates: {JSON.stringify(span.coordinates)}</div>
-                                                  )}
-                                                </div>
-                                              ))}
-                                            </div>
-                                          </details>
-                                        )}
-                                    </article>
-                                  ))}
-                                </div>
-                              )}
-
-                              {paperTables.length > 0 && (
-                                <div className="space-y-3">
-                                  <h4 className="text-sm font-semibold text-slate-800">
-                                    Relevant tables
-                                  </h4>
-
-                                  {paperTables.map((table) => {
-                                    const tableId = table.table_id
-                                    const isTableExpanded = expandedTables[tableId]
-
-                                    return (
-                                      <article
-                                        key={`table-${tableId}`}
-                                        className="bg-white border border-slate-200 rounded-xl overflow-hidden"
-                                      >
-                                        <div className="p-5">
-                                          <div className="min-w-0">
-                                            <h5 className="font-semibold text-slate-900 leading-snug">
-                                              {table.table_title ||
-                                                (table.table_number
-                                                  ? `Table ${table.table_number}`
-                                                  : `Table ${table.table_index}`)}
-                                            </h5>
-
-                                            <div className="flex flex-wrap items-center gap-2 mt-2">
-                                              {table.page_start != null && (
-                                                <span className="text-xs text-slate-500">
-                                                  Page {table.page_start}
-                                                  {table.page_end !== table.page_start
-                                                    ? `–${table.page_end}`
-                                                    : ''}
-                                                </span>
-                                              )}
-
-                                              {table.section_title && (
-                                                <span className="text-xs text-slate-500">
-                                                  {table.section_title}
-                                                </span>
-                                              )}
-
-                                              <span className="text-xs bg-purple-50 text-purple-700 px-2.5 py-1 rounded-full font-medium">
-                                                Table relevance {formatScore(table.similarity_score)}
-                                              </span>
-                                            </div>
-                                          </div>
-
-                                          <div className="mt-4">
-                                            <TablePreview table={table} />
-                                          </div>
-
-                                          <button
-                                            type="button"
-                                            onClick={() => toggleTable(tableId)}
-                                            className="mt-4 flex items-center gap-2 text-sm font-medium text-purple-600 hover:text-purple-800 transition"
-                                          >
-                                            {isTableExpanded ? (
-                                              <>
-                                                <ChevronUp size={17} />
-                                                Hide extraction details
-                                              </>
-                                            ) : (
-                                              <>
-                                                <ChevronDown size={17} />
-                                                View extraction details
-                                              </>
-                                            )}
-                                          </button>
-                                        </div>
-
-                                        {isTableExpanded && (
-                                          <div className="border-t border-slate-100 bg-slate-50 p-5 space-y-4">
-                                            {tableDetailsLoading[tableId] ? (
-                                              <div className="flex items-center gap-2 text-sm text-slate-500">
-                                                <Loader2 size={16} className="animate-spin" />
-                                                Loading extraction details...
-                                              </div>
-                                            ) : tableDetailsErrors[tableId] ? (
-                                              <div className="space-y-3">
-                                                <p className="text-sm text-red-600">
-                                                  {tableDetailsErrors[tableId]}
-                                                </p>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => loadTableDetails(tableId)}
-                                                  className="text-sm font-medium text-indigo-600 hover:text-indigo-800"
-                                                >
-                                                  Retry loading details
-                                                </button>
-                                              </div>
-                                            ) : tableDetails[tableId] ? (
-                                              <>
-                                                {tableDetails[tableId].table_text && (
-                                                  <div>
-                                                    <h6 className="text-sm font-semibold text-slate-800 mb-2">
-                                                      Searchable table text
-                                                    </h6>
-                                                    <p className="bg-white border border-slate-200 rounded-xl p-4 text-sm text-slate-600 whitespace-pre-wrap leading-6">
-                                                      {tableDetails[tableId].table_text}
-                                                    </p>
-                                                  </div>
-                                                )}
-
-                                                <div>
-                                                  <div className="flex items-center gap-2 mb-3">
-                                                    <Database size={17} className="text-purple-600" />
-                                                    <h6 className="text-sm font-semibold text-slate-800">
-                                                      Raw extracted data
-                                                    </h6>
-                                                  </div>
-                                                  {tableDetails[tableId].raw_table_data != null ? (
-                                                    <pre className="bg-slate-900 text-slate-100 rounded-xl p-4 text-xs leading-6 overflow-x-auto max-h-96 overflow-y-auto">
-                                                      {JSON.stringify(tableDetails[tableId].raw_table_data, null, 2)}
-                                                    </pre>
-                                                  ) : (
-                                                    <p className="text-sm text-slate-500 bg-white border border-slate-200 rounded-xl p-4">
-                                                      Original raw extraction data is not available for this table.
-                                                    </p>
-                                                  )}
-                                                </div>
-
-                                                {Array.isArray(tableDetails[tableId].footnotes) &&
-                                                  tableDetails[tableId].footnotes.length > 0 && (
-                                                    <div>
-                                                      <h6 className="text-sm font-semibold text-slate-800 mb-2">
-                                                        Footnotes
-                                                      </h6>
-                                                      <p className="bg-white border border-slate-200 rounded-xl p-4 text-xs text-slate-600 whitespace-pre-wrap">
-                                                        {tableDetails[tableId].footnotes.map((note) =>
-                                                          typeof note === 'object'
-                                                            ? JSON.stringify(note)
-                                                            : String(note)
-                                                        ).join(' | ')}
-                                                      </p>
-                                                    </div>
-                                                  )}
-
-                                                {(tableDetails[tableId].page_fragments ||
-                                                  tableDetails[tableId].coordinates) && (
-                                                    <div>
-                                                      <h6 className="text-sm font-semibold text-slate-800 mb-2">
-                                                        Source location and layout
-                                                      </h6>
-                                                      <pre className="bg-white border border-slate-200 rounded-xl p-4 text-xs leading-5 overflow-x-auto max-h-72">
-                                                        {JSON.stringify({
-                                                          page_fragments: tableDetails[tableId].page_fragments,
-                                                          coordinates: tableDetails[tableId].coordinates,
-                                                        }, null, 2)}
-                                                      </pre>
-                                                    </div>
-                                                  )}
-                                              </>
-                                            ) : null}
-                                          </div>
-                                        )}
-                                      </article>
-                                    )
-                                  })}
-                                </div>
-                              )}
-                            </>
-                          )
-                        })()}
-                      </section>
-
-                      {passageCount === 0 && paperTables.length > 0 && (
-                        <p className="text-sm text-slate-500">
-                          No separate explanatory passage was retrieved for this paper. The matching structured tables are shown below.
-                        </p>
-                      )}
-
-                      {passageCount === 0 && paperTables.length === 0 && (
-                        <p className="text-sm text-slate-500">
-                          No relevant passages or tables are available for this paper.
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        ) : (
-          <div className="bg-white border border-slate-200 border-dashed rounded-xl p-8 text-center">
-            <FileText size={28} className="mx-auto text-slate-400 mb-3" />
-            <p className="text-sm font-medium text-slate-700">
-              No matching research documents found.
-            </p>
-            <p className="text-xs text-slate-500 mt-1">
-              Try another query to find relevant research passages and tables.
-            </p>
-          </div>
-        )}
-      </section>
         </div>
       )}
 

@@ -1,0 +1,190 @@
+{
+  "description": "Manually labeled TopicDoc Finder search relevance evaluation dataset grounded in the indexed 17-paper corpus.",
+  "queries": [
+    {
+      "id": "q1_teenage_exercise_habits",
+      "category": "negative_intent_mismatch",
+      "query": "Factors influencing teenage exercise habits",
+      "notes": "No paper in the corpus studies factors influencing teenage exercise habits. d7f9b7e0 studies how exercise affects teenagers' eyesight (myopia), and eyesight/Scorpio/digital-rights papers must be excluded.",
+      "relevant_doc_ids": [],
+      "relevant_table_ids": [],
+      "strict_exclude_doc_ids": [
+        "c84fa1cc-e634-489a-88bf-48c16a4f55b8",
+        "49652bb9-d75a-4a04-9b73-08247c675642",
+        "c138f0d0-c771-43ef-a061-a9330e842b2a",
+        "6e973143-8a0f-4a0f-b418-a141122a2d0b"
+      ]
+    },
+    {
+      "id": "q2_ml_healthcare",
+      "category": "broad_research_topic",
+      "query": "Machine learning applications in healthcare",
+      "notes": "The 4 dysarthria/Parkinson's speech ML papers are genuinely relevant; general LLM/MoE/astrophysics/image-retrieval papers must not rank as relevant.",
+      "relevant_doc_ids": [
+        "0a949ae7-6f60-475a-b684-954f2d0ab211",
+        "b3337183-05dd-48a9-b902-54c2616442df",
+        "f81747ca-65ed-4fff-a5b8-6a5e51d9149e",
+        "c00881f3-9280-4eb0-8d4b-8010cc8fc916"
+      ],
+      "relevant_table_ids": [
+        "373c10dd-de72-4a2b-9b4c-0ff24284ccc4",
+        "384b8552-a4fb-4e18-a7c4-c4c72082d870",
+        "66d6fcb3-61bd-4007-9cd5-4182e4712bab",
+        "78307a08-a246-421c-9298-b5636f36171d",
+        "10e81868-0f55-4f8b-a5d5-abb2878536c2",
+        "965c2552-85ad-4b84-a9c5-3b48dd7c4d5a",
+        "2ad1487d-e932-49b4-9eaf-0742ebb4212f",
+        "b1bd80d2-059c-4ab8-8e47-4a27f213739b"
+      ],
+      "strict_exclude_doc_ids": [
+        "56b2dadc-2df4-45d6-8cb1-9593d3456256",
+        "96fb9a03-0d93-40ec-884b-e6e43826b409",
+        "97fadfa5-ca06-4e05-8612-9c0db07d4e1e",
+        "9d38ef40-d488-4453-94be-3c843ce93872",
+        "c84fa1cc-e634-489a-88bf-48c16a4f55b8"
+      ]
+    },
+    {
+      "id": "q3_exact_parkinsons_biomarkers",
+      "category": "exact_research_topic",
+      "query": "digital speech biomarkers for Parkinson's disease dysarthria",
+      "notes": "Directly targets the hypokinetic dysarthria digital speech biomarkers paper and closely related Parkinson's/dysarthria speech papers.",
+      "relevant_doc_ids": [
+        "0a949ae7-6f60-475a-b684-954f2d0ab211",
+        "b3337183-05dd-48a9-b902-54c2616442df",
+        "c00881f3-9280-4eb0-8d4b-8010cc8fc916",
+        "f81747ca-65ed-4fff-a5b8-6a5e51d9149e"
+      ],
+      "relevant_table_ids": [
+        "152f76f3-422d-479e-9b68-1da7ee4000bd",
+        "53b3049e-184f-4438-9ceb-07e63a02a349",
+        "91a208e5-6eb5-47e8-8412-e9c43e019448",
+        "427f4e97-ca98-40c0-9191-1bfc407d664d"
+      ],
+      "strict_exclude_doc_ids": []
+    },
+    {
+      "id": "q4_synonyms_vocal_impairment",
+      "category": "synonyms_conceptual",
+      "query": "automated detection of neurological vocal impairment using deep neural networks",
+      "notes": "Conceptual paraphrase of dysarthria detection via deep learning / speech representations without sharing the exact word 'dysarthria'.",
+      "relevant_doc_ids": [
+        "f81747ca-65ed-4fff-a5b8-6a5e51d9149e",
+        "b3337183-05dd-48a9-b902-54c2616442df",
+        "0a949ae7-6f60-475a-b684-954f2d0ab211",
+        "c00881f3-9280-4eb0-8d4b-8010cc8fc916"
+      ],
+      "relevant_table_ids": [],
+      "strict_exclude_doc_ids": []
+    },
+    {
+      "id": "q5_acronyms_slo_llm",
+      "category": "acronyms",
+      "query": "SLO heterogeneous LLM inference serving",
+      "notes": "Acronym-heavy query targeting Scorpio LLM serving; must not pull in Mahindra Scorpio or galaxy SCORPIO.",
+      "relevant_doc_ids": [
+        "8d5eb846-6f20-46d0-9c2e-4a21de77938c"
+      ],
+      "relevant_table_ids": [
+        "9d48606c-adcd-4b08-88a2-0c116ce67651"
+      ],
+      "strict_exclude_doc_ids": [
+        "c84fa1cc-e634-489a-88bf-48c16a4f55b8",
+        "96fb9a03-0d93-40ec-884b-e6e43826b409",
+        "c6b375f7-c2af-4b39-a7a3-e16ea044b274"
+      ]
+    },
+    {
+      "id": "q6_medical_covid_vision",
+      "category": "medical_hyphenated_terminology",
+      "query": "COVID-19 screen time effects on eye sight in medical students",
+      "notes": "Targets the COVID-19 eyesight study (c138f0d0) and screen time eyesight study (49652bb9), NOT Indian COVID-19 case ratio statistics (d774da6d) matching 'COVID-19'.",
+      "relevant_doc_ids": [
+        "c138f0d0-c771-43ef-a061-a9330e842b2a",
+        "49652bb9-d75a-4a04-9b73-08247c675642"
+      ],
+      "relevant_table_ids": [
+        "9407aa45-423d-4d50-8074-b900d8234ad0",
+        "59f23eaf-60b7-49b5-9483-20f869ef766f",
+        "6bec5b20-8a43-4c43-9a0e-7f5433024b59",
+        "0b828e9c-1d8f-4066-b12b-09937adada75",
+        "7c20efd8-d5a5-4860-af2d-e8c691352975",
+        "6669789e-3576-457f-bb32-8022786178cd"
+      ],
+      "strict_exclude_doc_ids": [
+        "d774da6d-6df6-4f54-a3bd-9cbee22c3489"
+      ]
+    },
+    {
+      "id": "q7_tables_dysarthria_mcc",
+      "category": "table_focused",
+      "query": "cross-lingual dysarthria classification accuracy and MCC results",
+      "notes": "Table-centric query where evaluation metrics tables in b3337183, 0a949ae7, and c00881f3 are primary evidence.",
+      "relevant_doc_ids": [
+        "b3337183-05dd-48a9-b902-54c2616442df",
+        "0a949ae7-6f60-475a-b684-954f2d0ab211",
+        "c00881f3-9280-4eb0-8d4b-8010cc8fc916"
+      ],
+      "relevant_table_ids": [
+        "373c10dd-de72-4a2b-9b4c-0ff24284ccc4",
+        "384b8552-a4fb-4e18-a7c4-c4c72082d870",
+        "66d6fcb3-61bd-4007-9cd5-4182e4712bab",
+        "78307a08-a246-421c-9298-b5636f36171d",
+        "10e81868-0f55-4f8b-a5d5-abb2878536c2",
+        "dc64f1e5-d776-4bbc-a2af-8ccb6ba60e42",
+        "3a8d5b1b-57bb-4c5e-8b32-56b28b4b268b",
+        "2a0fbad6-0187-4e1d-a9bd-dc45e2cb514b",
+        "4adddfa7-8abb-4705-8f0c-f0e3858e7575",
+        "57c1599d-0a25-4e80-8466-4489bebb5a63",
+        "8f2131b3-d81c-4599-9f4a-6cbe7081b51a",
+        "679f88a3-7812-46c8-88b9-ee673178590f",
+        "1134aaaf-4d33-490c-bb7b-caa6930cce98",
+        "a702ad98-79c6-4057-a4e5-f63873508eec",
+        "dd099669-0440-452b-a707-441f15737fd7"
+      ],
+      "strict_exclude_doc_ids": []
+    },
+    {
+      "id": "q8_short_galaxy_visualization",
+      "category": "short_query",
+      "query": "galaxy visualization",
+      "notes": "Short 2-word query targeting astrophysics SCORPIO papers without pulling Mahindra Scorpio or LLM Scorpio.",
+      "relevant_doc_ids": [
+        "96fb9a03-0d93-40ec-884b-e6e43826b409",
+        "c6b375f7-c2af-4b39-a7a3-e16ea044b274"
+      ],
+      "relevant_table_ids": [
+        "39fede8b-67f9-4c66-878c-0b2da1c89cbb",
+        "08fef535-1a56-4073-a354-a2c27f4cffa8"
+      ],
+      "strict_exclude_doc_ids": [
+        "c84fa1cc-e634-489a-88bf-48c16a4f55b8",
+        "8d5eb846-6f20-46d0-9c2e-4a21de77938c"
+      ]
+    },
+    {
+      "id": "q9_long_digital_rights",
+      "category": "long_query",
+      "query": "How can a human-compatible sociotechnical architecture layer enforce digital rights across conflicting regulatory regimes",
+      "notes": "Long multi-clause query targeting Rights by Architecture (6e973143).",
+      "relevant_doc_ids": [
+        "6e973143-8a0f-4a0f-b418-a141122a2d0b"
+      ],
+      "relevant_table_ids": [
+        "d9274c27-3fd5-41c2-8387-871d58f704ae",
+        "9a8a22e5-5cf4-4e24-9047-0c2e776bcae6",
+        "704f659b-0eb4-4a12-b893-818964fe7fb6"
+      ],
+      "strict_exclude_doc_ids": []
+    },
+    {
+      "id": "q10_out_of_domain_quantum",
+      "category": "out_of_domain_few_or_zero_results",
+      "query": "quantum cryptography post-lattice key exchange protocols",
+      "notes": "Completely out-of-domain query; should return 0 results once relevance filtering is calibrated.",
+      "relevant_doc_ids": [],
+      "relevant_table_ids": [],
+      "strict_exclude_doc_ids": []
+    }
+  ]
+}

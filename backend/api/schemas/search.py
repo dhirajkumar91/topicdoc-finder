@@ -99,6 +99,59 @@ class RelevantTable(BaseModel):
     ranking_stage: str | None = None
 
 
+class SearchSummaryCitation(BaseModel):
+    """One piece of evidence backing a summary claim."""
+
+    citation_number: int | None = None
+    document_id: str | None = None
+    chunk_id: str | None = None
+    table_id: str | None = None
+    section_title: str | None = None
+    page_number: int | None = None
+    quote_snippet: str | None = None
+    # Optional self-contained traceability so the UI can render a source panel
+    # without always joining citations back to `results`/`relevant_tables`.
+    document_title: str | None = None
+    source_name: str | None = None
+    pdf_url: str | None = None
+    source_url: str | None = None
+
+
+class QueryAlignment(BaseModel):
+    """Assessment of how directly a document matches the user's query."""
+
+    relevance_level: str = Field(
+        default="partial",
+        description="direct | partial | tangential",
+    )
+    scope_note: str | None = None
+
+
+class StudyProfile(BaseModel):
+    """Compact structured metadata extracted from a paper."""
+
+    methodology: str | None = None
+    sample_or_dataset: str | None = None
+    region_and_timeframe: str | None = None
+
+
+class SearchSummary(BaseModel):
+    """Query-aligned, evidence-grounded summary of search results."""
+
+    status: str = Field(
+        description="generated | extractive | no_results | unavailable"
+    )
+    model_used: str | None = None
+    query_alignment: QueryAlignment | None = None
+    study_profile: StudyProfile | None = None
+    executive_synthesis: str | None = None
+    key_findings_methods_quantitative_highlights: str | None = None
+    research_gaps_limitations: str | None = None
+    actionable_research_directions: str | None = None
+    citations: list[SearchSummaryCitation] = Field(default_factory=list)
+    message: str | None = None
+
+
 class ResearchPaperResult(BaseModel):
     """A paper result with document-level and passage-level ranking metadata."""
 
@@ -113,6 +166,7 @@ class ResearchPaperResult(BaseModel):
 
     # Aggregated cross-encoder score across the strongest passages.
     document_relevance_score: float | None = None
+    document_header_reranker_score: float | None = None
 
     # Deliberately excludes server-local file_path.
     similarity_score: float | None = None
@@ -134,6 +188,9 @@ class ResearchPaperResult(BaseModel):
     # Kept as an empty compatibility field; tables are returned at the response root.
     relevant_tables: list[RelevantTable] = Field(default_factory=list)
 
+    # Per-document query-aligned summary grounded in full stored content.
+    summary: SearchSummary | None = None
+
 
 class SearchResponse(BaseModel):
     query: str
@@ -141,3 +198,4 @@ class SearchResponse(BaseModel):
     results: list[ResearchPaperResult]
     total_tables: int
     relevant_tables: list[RelevantTable]
+    summary: SearchSummary | None = None
