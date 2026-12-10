@@ -36,6 +36,8 @@ from typing import Any
 from dotenv import load_dotenv
 from google import genai
 
+from key_pool import KeyPool, collect_keys, MASK
+
 from database.search_repository import (
     get_document_chunks,
     get_document_tables,
@@ -49,14 +51,19 @@ from database.search_repository import (
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_DIR / ".env", override=True)
 
-API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_API_KEYS = collect_keys("GEMINI_API_KEY", "GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY2")
+API_KEY = (GEMINI_API_KEYS[0] if GEMINI_API_KEYS else None)
+GEMINI_KEY_POOL = KeyPool(GEMINI_API_KEYS)
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "").strip()
 if FALLBACK_MODEL == MODEL_NAME:
     FALLBACK_MODEL = ""
 
 # Groq configuration (primary provider)
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_API_KEYS = collect_keys("GROQ_API_KEY", "GROQ_API_KEY_1", "GROQ_API_KEY_2", "GROQ_API_KEY_3", "GROQ_API_KEY_4",
+                            "GROQ_API_KEY1", "GROQ_API_KEY2", "GROQ_API_KEY3", "GROQ_API_KEY4")
+GROQ_API_KEY = (GROQ_API_KEYS[0] if GROQ_API_KEYS else None)
+GROQ_KEY_POOL = KeyPool(GROQ_API_KEYS)
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_FAST_MODEL = os.getenv("GROQ_FAST_MODEL", "openai/gpt-oss-20b")
 GROQ_TIMEOUT_SECONDS = float(os.getenv("GROQ_TIMEOUT_SECONDS", "25"))
@@ -142,11 +149,13 @@ GAP_SIGNAL_TERMS = (
 # --------------------------------------------------
 
 
-def _create_client():
-    """Create a Gemini API client lazily so import never requires a key."""
-    if not API_KEY:
+def _create_client(api_key=None):
+    if API_KEY is None and api_key is None and not GEMINI_API_KEYS:
         return None
-    return genai.Client(api_key=API_KEY)
+    key = api_key or (GEMINI_KEY_POOL.next() if GEMINI_KEY_POOL else None)
+    if not key:
+        return None
+    return genai.Client(api_key=key)
 
 
 def _get_error_status_code(error):
@@ -270,52 +279,54 @@ def _run_with_timeout(client, model, contents):
 
 
 def _generate_with_groq(prompt):
-    """Generate a summary via Groq (OpenAI-compatible endpoint).
-
-    Returns (data, model_used) on success, or raises on failure/timeout.
-    Groq is the primary provider; tries primary model then fast secondary.
-    """
     import httpx
 
-    if not GROQ_API_KEY:
+    if not GROQ_KEY_POOL:
         raise ValueError("GROQ_API_KEY is not configured")
 
     url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
 
     models_to_try = [GROQ_MODEL]
     if GROQ_FAST_MODEL and GROQ_FAST_MODEL != GROQ_MODEL:
         models_to_try.append(GROQ_FAST_MODEL)
 
     last_error = None
-    for model in models_to_try:
-        try:
-            payload = {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": "You are a meticulous academic research analyst. Return only valid JSON."},
-                    {"role": "user", "content": prompt},
-                ],
-                "response_format": {"type": "json_object"},
-                "temperature": 0.2,
-                "max_tokens": 4096,
-            }
-            with httpx.Client(timeout=GROQ_TIMEOUT_SECONDS) as client:
-                response = client.post(url, headers=headers, json=payload)
-                response.raise_for_status()
-                data = response.json()
-            content = data["choices"][0]["message"]["content"]
-            parsed = parse_json_response(content)
-            if not isinstance(parsed, dict):
-                raise ValueError("Groq response is not a JSON object")
-            return parsed, model
-        except Exception as error:
-            last_error = error
-            print(f"[GROQ FAILED] {model}: {type(error).__name__}: {error}")
-
+    for _ in range(len(GROQ_KEY_POOL)):
+        key = GROQ_KEY_POOL.next()
+        if not key:
+            break
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        }
+        for model in models_to_try:
+            try:
+                payload = {
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": "You are a meticulous academic research analyst. Return only valid JSON."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.2,
+                    "max_tokens": 4096,
+                }
+                with httpx.Client(timeout=GROQ_TIMEOUT_SECONDS) as client:
+                    response = client.post(url, headers=headers, json=payload)
+                    response.raise_for_status()
+                    data = response.json()
+                content = data["choices"][0]["message"]["content"]
+                parsed = parse_json_response(content)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Groq response is not a JSON object")
+                return parsed, model
+            except Exception as error:
+                last_error = error
+                print(f"[GROQ FAILED] {MASK(key)} {model}: {type(error).__name__}")
+                GROQ_KEY_POOL.mark_failed(key, error)
+                if _get_error_status_code(error) == 413:
+                    raise
+                # try next key/model
     raise last_error
 
 
@@ -1302,9 +1313,13 @@ def _generate_summary(query, per_document_evidence, sources):
     Provider chain: Groq (primary) -> Gemini (secondary) -> None (extractive).
     """
     prompt = _build_prompt(query, per_document_evidence)
+    # Bound prompt size to avoid 413 Payload Too Large.
+    MAX_PROMPT_CHARS = 12000
+    if len(prompt) > MAX_PROMPT_CHARS:
+        prompt = prompt[:MAX_PROMPT_CHARS] + "\n...[truncated]..."
 
     # 1. Try Groq first (primary provider).
-    if GROQ_API_KEY:
+    if GROQ_API_KEY and GROQ_KEY_POOL:
         try:
             parsed, model_used = _generate_with_groq(prompt)
             cleaned = _clean_model_output(parsed, sources)
@@ -1314,20 +1329,26 @@ def _generate_summary(query, per_document_evidence, sources):
             print(f"[GROQ SUMMARY FAILED] {type(error).__name__}: {error}")
 
     # 2. Fall back to Gemini (secondary provider).
-    client = _create_client()
-    if client is not None:
-        try:
-            response, used_model = _generate_with_model_fallback(
-                client=client,
-                contents=[prompt],
-                description="Query-aligned full-document search-result summarization",
-            )
-            data = parse_json_response(response.text)
-            cleaned = _clean_model_output(data, sources)
-            if cleaned is not None:
-                return cleaned, STATUS_GENERATED, used_model
-        except Exception as error:
-            print(f"[GEMINI SUMMARY FAILED] {type(error).__name__}: {error}")
+    if GEMINI_KEY_POOL and API_KEY is not None:
+        for _ in range(len(GEMINI_KEY_POOL)):
+            client = _create_client()
+            if client is None:
+                break
+            try:
+                response, used_model = _generate_with_model_fallback(
+                    client=client,
+                    contents=[prompt],
+                    description="Query-aligned full-document search-result summarization",
+                )
+                data = parse_json_response(response.text)
+                cleaned = _clean_model_output(data, sources)
+                if cleaned is not None:
+                    return cleaned, STATUS_GENERATED, used_model
+            except Exception as error:
+                print(f"[GEMINI SUMMARY FAILED] {type(error).__name__}")
+                if _get_error_status_code(error) == 413:
+                    break
+                continue
 
     return None, STATUS_UNAVAILABLE, None
 

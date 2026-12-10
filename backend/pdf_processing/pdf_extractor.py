@@ -283,14 +283,86 @@ def extract_headings_from_pdf(file_path):
     return extract_source_aware_text_from_pdf(file_path)["headings"]
 
 
-def normalize_table_cell(value):
-    """
-    Normalize whitespace inside a table cell.
+_COMMON_WORDS = {
+    "a","an","the","and","or","but","if","as","at","by","for","from","in",
+    "into","is","it","its","of","on","to","up","via","with","be","been",
+    "being","am","are","was","were","have","has","had","do","does","did",
+    "will","would","could","should","may","might","must","can","cannot",
+    "i","you","he","she","we","they","them","their","his","her","hers",
+    "my","mine","our","ours","your","yours","this","that","these","those",
+    "here","there","where","when","why","how","what","which","who","whom",
+    "whose","all","any","both","each","few","more","most","other","some",
+    "such","no","nor","not","only","own","same","so","than","too","very",
+    "just","now","then","also","even","well","back","still","down","off",
+    "over","under","again","further","once","here","there","about","above",
+    "below","between","through","during","before","after","since","until",
+    "while","out","on","off","over","under","again","further","then","once",
+    "s","t","d","ll","m","o","re","ve","y","ain","aren","couldn","didn",
+    "doesn","hadn","hasn","haven","isn","ma","mightn","mustn","needn",
+    "shan","shouldn","wasn","weren","won","wouldn",
+    # table / research-domain terms frequently seen in extracted cells.
+    "supervised","learning","requires","require","training","dataset",
+    "datasets","group","groups","element","elements","that","share","shares",
+    "shared","common","property","properties","specify","specifies",
+    "specified","goal","goals","machine","type","types","overview","of",
+    "classification","classify","regression","cluster","clustering","model",
+    "models","data","study","studies","paper","papers","method","methods",
+    "result","results","figure","figures","table","tables","section","sections",
+    "page","pages","university","college","research","researcher","researchers",
+    "analysis","analyses","approach","approaches","technique","techniques",
+    "algorithm","algorithms","performance","accuracy","precision","recall",
+    "score","scores","evaluation","experiment","experiments","validation",
+    "train","test","tests","valid","methodology","result","findings",
+    "conclusion","conclusions","introduction","background","summary",
+    "summarized","dataset","datasets","training","testing",
+}
 
-    - Replace line breaks with spaces.
-    - Collapse repeated whitespace.
-    - Remove unnecessary spaces before punctuation.
-    - Preserve the original characters and numerical values.
+
+def _segment_long_word(token, dictionary):
+    """Segment a long unbroken alphabetic token into dictionary words.
+
+    Only applied when the ENTIRE token can be broken into known words, which
+    keeps technical terms and unsegmentable strings intact.
+    """
+
+    if not token.isalpha() or len(token) < 18:
+        return token
+
+    n = len(token)
+    lower = token.lower()
+    can_break = [False] * (n + 1)
+    can_break[0] = True
+    prev = [-1] * (n + 1)
+    max_word = 30
+    for i in range(1, n + 1):
+        for j in range(max(0, i - max_word), i):
+            if can_break[j] and lower[j:i] in dictionary:
+                can_break[i] = True
+                prev[i] = j
+                break
+    if not can_break[n]:
+        return token
+
+    parts = []
+    i = n
+    while i > 0:
+        j = prev[i]
+        parts.append(token[j:i])
+        i = j
+    parts.reverse()
+    return " ".join(parts)
+
+
+def clean_table_text(value):
+    """Clean spacing and punctuation inside a table cell without altering
+    table structure, decimals, URLs, identifiers, or normal short words.
+
+    - Restores missing spaces at case boundaries (fooBar -> foo Bar).
+    - Adds spaces around parentheses/brackets where glued (word(abc, )the).
+    - Segments long unbroken alphabetic runs (len >= 18) via dictionary.
+    - Collapses repeated punctuation (,,, -> ,, .. -> .).
+    - Ensures single space after commas/semicolons/periods in prose while
+      protecting decimals (0.05) and URLs.
     """
 
     if value is None:
@@ -298,13 +370,68 @@ def normalize_table_cell(value):
 
     text = str(value)
 
-    # Replace line breaks and tabs with spaces
-    text = re.sub(r"\s+", " ", text)
+    # Protect URLs from spacing/punctuation changes.
+    url_placeholders = {}
 
-    # Remove spaces before punctuation
+    def _protect(match):
+        key = "\x00URL{}\x00".format(len(url_placeholders))
+        url_placeholders[key] = match.group(0)
+        return key
+
+    text = re.sub(r"https?://\S+|www\.\S+", _protect, text)
+
+    # Collapse whitespace.
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        for key, val in url_placeholders.items():
+            text = text.replace(key, val)
+        return text
+
+    # Restore missing spaces at case boundaries: fooBar -> foo Bar.
+    # Do not split acronym-like runs where a single lowercase is surrounded by
+    # uppercase (e.g. PhD, McDonald).
+    text = re.sub(r"(?<![A-Z])([a-z])([A-Z])", r"\1 \2", text)
+    # Space after closing parens/brackets before a letter: )the -> ) the.
+    text = re.sub(r"([)\]}])([A-Za-z])", r"\1 \2", text)
+    # Space before an opening paren after a word char: word(abc -> word (abc.
+    text = re.sub(r"(\w)(\()", r"\1 \2", text)
+
+    # Segment long unbroken alphabetic runs (len >= 18) via dictionary.
+    text = re.sub(r"[A-Za-z]{18,}", lambda m: _segment_long_word(m.group(0), _COMMON_WORDS), text)
+
+    # Collapse repeated punctuation.
+    text = re.sub(r",{2,}", ",", text)
+    text = re.sub(r"\.{2,}", ".", text)
+    # Fix broken comma-period sequences.
+    text = re.sub(r"\.,", ".", text)
+    text = re.sub(r",\.", ",", text)
+    # Remove space before punctuation.
     text = re.sub(r"\s+([.,;:!?])", r"\1", text)
+    # Add single space after punctuation in prose (protect decimals: digit follows).
+    text = re.sub(r"([,;])(?=[^\s\d])", r"\1 ", text)
+    text = re.sub(r"(?<![A-Za-z])\.(?=[^\s\d])", ". ", text)
 
-    return text.strip()
+    # Restore URLs.
+    for key, val in url_placeholders.items():
+        text = text.replace(key, val)
+
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def normalize_table_cell(value):
+    """
+    Normalize whitespace inside a table cell.
+
+    - Replace line breaks with spaces.
+    - Collapse repeated whitespace.
+    - Remove unnecessary spaces before punctuation.
+    - Restore missing spaces between run-on words and fix stray punctuation.
+    - Preserve the original characters and numerical values.
+    """
+
+    return clean_table_text(value)
+
 
 
 
