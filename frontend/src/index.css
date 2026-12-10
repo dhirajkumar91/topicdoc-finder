@@ -10,3 +10,111 @@ body {
   min-height: 100vh;
   font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
+
+/* Keep the project workbench aligned with the rest of the light workspace. */
+.project-workspace [class*="bg-[#"],
+.project-workspace [class*="bg-slate-900"],
+.project-workspace [class*="bg-slate-800"],
+.project-workspace [class*="bg-slate-700"],
+.project-workspace [class*="bg-white/["] {
+  background-color: #fff !important;
+}
+
+.project-workspace [class*="bg-cyan-400/"],
+.project-workspace [class*="bg-cyan-500/"],
+.project-workspace [class*="bg-indigo-500/"] {
+  background-color: #eef2ff !important;
+}
+
+.project-workspace [class~="bg-cyan-400"],
+.project-workspace [class~="bg-cyan-500"] {
+  background-color: #4f46e5 !important;
+}
+
+.project-workspace [class*="text-white"],
+.project-workspace [class*="text-slate-100"],
+.project-workspace [class*="text-slate-200"],
+.project-workspace [class*="text-slate-300"] {
+  color: #334155 !important;
+}
+
+.project-workspace [class*="text-cyan-"] {
+  color: #4f46e5 !important;
+}
+
+.project-workspace [class*="text-slate-400"] {
+  color: #64748b !important;
+}
+
+.project-workspace [class*="text-emerald-300"] {
+  color: #047857 !important;
+}
+
+.project-workspace [class*="text-rose-300"] {
+  color: #be123c !important;
+}
+
+.project-workspace [class*="border-slate-700"],
+.project-workspace [class*="border-slate-800"],
+.project-workspace [class*="border-cyan-"],
+.project-workspace [class*="border-white/"] {
+  border-color: #e2e8f0 !important;
+}
+
+.project-workspace [class*="bg-gradient-to-r"] {
+  background-image: none !important;
+  background-color: #4f46e5 !important;
+}
+
+.project-workspace button[class*="bg-gradient-to-r"] {
+  color: #fff !important;
+}
+
+@media print {
+  @page {
+    size: auto;
+    margin: 18mm 16mm;
+  }
+
+  body {
+    min-width: 0;
+    background: #fff !important;
+    color: #172033 !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  body * {
+    visibility: hidden !important;
+  }
+
+  .analysis-report,
+  .analysis-report * {
+    visibility: visible !important;
+  }
+
+  .analysis-report {
+    position: absolute !important;
+    inset: 0 auto auto 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    overflow: visible !important;
+    border: 0 !important;
+    box-shadow: none !important;
+  }
+
+  .analysis-report .report-content {
+    padding: 0 !important;
+  }
+
+  .analysis-report .no-print,
+  .no-print {
+    display: none !important;
+  }
+
+  .analysis-report article,
+  .analysis-report section {
+    break-inside: avoid-page;
+  }
+}
