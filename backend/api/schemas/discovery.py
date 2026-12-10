@@ -9,10 +9,15 @@ class DiscoveryRequest(BaseModel):
     )
 
     max_results_per_source: int = Field(
-        default=5,
+        default=10,
         ge=1,
-        le=20,
-        description="Maximum papers to retrieve from each source.",
+        le=25,
+        description=(
+            "Maximum papers to retrieve from each source. Defaults to 10 "
+            "per source so the merged, deduplicated candidate pool can "
+            "yield roughly 20-25 relevant results when sources have "
+            "enough matches."
+        ),
     )
 
 
