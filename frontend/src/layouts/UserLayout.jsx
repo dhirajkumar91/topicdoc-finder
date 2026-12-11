@@ -7,7 +7,6 @@ import {
   BookOpen,
   Bot,
   Menu,
-  X,
   PanelLeftClose,
   PanelLeftOpen,
   WandSparkles,
@@ -30,12 +29,6 @@ const SIDEBAR_WIDTH_KEY = 'topicdoc-user-sidebar-width'
 const LAST_EXPANDED_WIDTH_KEY = 'topicdoc-user-sidebar-last-expanded-width'
 const PROJECTS_KEY = 'topicdoc-workspace-projects'
 const RECENTS_PAGE_SIZE = 30
-const PAGE_TITLES = {
-  '/': 'Research workspace',
-  '/paper-analysis': 'Paper Analysis',
-  '/paper-gap-analyzer': 'Paper Gap Analyzer',
-  '/cross-paper-analysis': 'Cross Paper Analysis',
-}
 
 function readProjects() {
   try {
@@ -250,27 +243,60 @@ export default function UserLayout() {
           isMobileOpen ? 'translate-x-0' : '-translate-x-full'
         } ${sidebar.isResizing ? 'md:select-none md:transition-none' : ''}`}
       >
-        {/* Pinned top section: brand header */}
-        <div className={`flex h-16 shrink-0 items-center border-b border-slate-200 ${
-          isCompact ? 'justify-center px-2' : 'gap-3 px-4'
+        {/* Pinned top section: brand header with the sidebar open/close control */}
+        <div className={`flex h-14 shrink-0 items-center ${
+          isCompact ? 'justify-center px-2' : 'gap-2 px-3'
         }`}>
-          <NavLink to="/" aria-label="TopicDoc Finder home" title={isCompact ? 'TopicDoc Finder' : undefined} onClick={() => setIsMobileOpen(false)} className="flex min-w-0 items-center gap-3 rounded-lg focus-visible:outline-2 focus-visible:outline-indigo-500">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white"><BookOpen size={20} /></div>
-            {!isCompact && <span className="min-w-0 truncate text-lg font-bold tracking-tight">TopicDoc <span className="text-indigo-600">Finder</span></span>}
-          </NavLink>
-          <button
-            type="button"
-            onClick={() => setIsMobileOpen(false)}
-            aria-label="Close navigation menu"
-            className="ml-auto rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 md:hidden"
-          >
-            <X size={19} />
-          </button>
+          {isCompact ? (
+            // Rail: the logo doubles as the "open sidebar" button; hovering swaps in the panel icon.
+            <button
+              type="button"
+              onClick={sidebar.toggle}
+              aria-label="Open sidebar"
+              title="Open sidebar"
+              aria-expanded={false}
+              aria-controls="user-sidebar"
+              className="group relative flex h-9 w-9 items-center justify-center rounded-xl focus-visible:outline-2 focus-visible:outline-indigo-500"
+            >
+              <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
+                <BookOpen size={20} />
+              </span>
+              <span className="absolute inset-0 flex items-center justify-center rounded-xl text-slate-600 opacity-0 transition-opacity hover:bg-slate-100 group-hover:opacity-100 group-focus-visible:opacity-100">
+                <PanelLeftOpen size={20} />
+              </span>
+            </button>
+          ) : (
+            <>
+              <NavLink to="/" aria-label="TopicDoc Finder home" onClick={() => setIsMobileOpen(false)} className="flex min-w-0 items-center gap-3 rounded-lg focus-visible:outline-2 focus-visible:outline-indigo-500">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white"><BookOpen size={20} /></div>
+                <span className="min-w-0 truncate text-lg font-bold tracking-tight">TopicDoc <span className="text-indigo-600">Finder</span></span>
+              </NavLink>
+              <button
+                type="button"
+                onClick={sidebar.toggle}
+                aria-label="Close sidebar"
+                title="Close sidebar"
+                aria-expanded={true}
+                aria-controls="user-sidebar"
+                className="ml-auto hidden shrink-0 rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 md:inline-flex"
+              >
+                <PanelLeftClose size={20} />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsMobileOpen(false)}
+                aria-label="Close navigation menu"
+                className="ml-auto shrink-0 rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 md:hidden"
+              >
+                <PanelLeftClose size={20} />
+              </button>
+            </>
+          )}
         </div>
 
-        {/* Scrollable middle section: navigation (only this area scrolls) */}
-        <nav className={`flex-1 min-h-0 overflow-x-hidden overflow-y-auto pt-3 pb-6 ${isCompact ? 'px-2' : 'px-3'}`}>
-          {/* New chat: always opens a fresh search page (a new location remounts it) */}
+        {/* Pinned: New chat stays in place while the navigation below scrolls */}
+        <div className={`shrink-0 pt-3 pb-2 ${isCompact ? 'px-2' : 'px-3'}`}>
+          {/* Always opens a fresh search page (a new location remounts it) */}
           <button
             type="button"
             onClick={() => {
@@ -279,7 +305,7 @@ export default function UserLayout() {
             }}
             title={isCompact ? 'New chat' : undefined}
             aria-label="New chat"
-            className={`group mb-4 flex min-h-10 w-full items-center rounded-lg text-sm font-medium text-slate-700 transition hover:bg-slate-100 hover:text-slate-900 ${
+            className={`group flex min-h-10 w-full items-center rounded-lg text-sm font-medium text-slate-700 transition hover:bg-slate-100 hover:text-slate-900 ${
               isCompact ? 'justify-center px-0' : 'gap-3 px-3'
             }`}
           >
@@ -288,6 +314,10 @@ export default function UserLayout() {
             </span>
             {!isCompact && <span className="min-w-0 truncate">New chat</span>}
           </button>
+        </div>
+
+        {/* Scrollable middle section: navigation (only this area scrolls) */}
+        <nav className={`flex-1 min-h-0 overflow-x-hidden overflow-y-auto pt-2 pb-6 ${isCompact ? 'px-2' : 'px-3'}`}>
           {!isCompact && (
             <p className="mb-3 whitespace-nowrap px-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
               Workspace
@@ -488,30 +518,19 @@ export default function UserLayout() {
       </aside>
 
       <div className="flex h-screen h-dvh min-w-0 flex-1 flex-col overflow-hidden">
-        <header className={`flex h-16 shrink-0 items-center justify-between border-b px-4 sm:px-6 lg:px-8 ${isProjectPage ? 'border-slate-200 bg-white' : 'border-slate-200 bg-white'}`}>
-          <div className="flex min-w-0 items-center gap-3">
+        {/* Borderless top row: no title bar, just the controls floating over the page */}
+        <header className="flex h-14 shrink-0 items-center justify-between bg-transparent px-4 sm:px-6">
+          <div className="flex min-w-0 items-center">
             <button
               type="button"
               onClick={() => setIsMobileOpen(true)}
               aria-label="Open navigation menu"
               aria-expanded={isMobileOpen}
               aria-controls="user-sidebar"
-              className={`rounded-lg p-2 transition md:hidden ${isProjectPage ? 'text-slate-600 hover:bg-slate-100' : 'text-slate-600 hover:bg-slate-100'}`}
+              className="rounded-lg p-2 text-slate-600 transition hover:bg-slate-100 md:hidden"
             >
               <Menu size={21} />
             </button>
-            <button
-              type="button"
-              onClick={sidebar.toggle}
-              aria-label={sidebar.isRail ? 'Expand sidebar' : 'Collapse sidebar'}
-              title={sidebar.isRail ? 'Expand sidebar' : 'Collapse sidebar'}
-              aria-expanded={!sidebar.isRail}
-              aria-controls="user-sidebar"
-              className={`hidden rounded-lg p-2 transition md:inline-flex ${isProjectPage ? 'text-slate-600 hover:bg-slate-100' : 'text-slate-600 hover:bg-slate-100'}`}
-            >
-              {sidebar.isRail ? <PanelLeftOpen size={20} /> : <PanelLeftClose size={20} />}
-            </button>
-            <p className="truncate text-sm font-medium text-slate-600">{isProjectPage ? 'Project workspace' : (PAGE_TITLES[location.pathname] || 'Research workspace')}</p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {!isProjectPage && <div className="flex shrink-0 items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-600">
