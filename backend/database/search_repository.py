@@ -636,6 +636,39 @@ def get_document_summary_fallbacks(document_ids):
 # --------------------------------------------------
 
 
+def get_document_metadata(document_id):
+    """Return the header metadata for one document, or None if absent.
+
+    Used to build a single-document summary on demand (progressive
+    search UI) without re-running retrieval.
+    """
+    from uuid import UUID
+
+    try:
+        document_uuid = UUID(str(document_id))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+    with SessionLocal() as session:
+        document = session.get(Document, document_uuid)
+
+        if document is None:
+            return None
+
+        return {
+            "document_id": str(document.id),
+            "title": document.title,
+            "abstract": document.abstract,
+            "authors": document.authors,
+            "published_date": document.published_date,
+            "source_name": document.source_name,
+            "external_id": document.external_id,
+            "doi": document.doi,
+            "source_url": document.source_url,
+            "pdf_url": document.pdf_url,
+        }
+
+
 def get_document_chunks(document_ids, limit_per_document=None):
     """Fetch all stored chunks for the given documents, grouped by document_id.
 

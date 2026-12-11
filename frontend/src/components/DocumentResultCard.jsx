@@ -3,12 +3,16 @@ import { FileText, ChevronDown, ChevronUp, ExternalLink } from 'lucide-react'
 import DocumentSummaryBlock from './DocumentSummaryBlock'
 import DocumentTablesBlock from './DocumentTablesBlock'
 
-export default function DocumentResultCard({ paper, tables }) {
+export default function DocumentResultCard({ paper, tables, summaryLoading = false }) {
   const [expanded, setExpanded] = useState(false)
   const authors = Array.isArray(paper.authors) ? paper.authors.filter(a => a && String(a).trim() && String(a).trim() !== ',') : []
   const docTables = Array.isArray(paper.relevant_tables) && paper.relevant_tables.length
     ? paper.relevant_tables
     : (tables || []).filter(t => t.document_id === paper.document_id)
+  const firstPassage = Array.isArray(paper.relevant_passages) ? paper.relevant_passages[0] : null
+  const snippetText = firstPassage
+    ? (Array.isArray(firstPassage.blocks) && firstPassage.blocks[0]?.text) || firstPassage.content || ''
+    : ''
 
   return (
     <div className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
@@ -25,6 +29,9 @@ export default function DocumentResultCard({ paper, tables }) {
             {paper && paper.published_date && <span>{(() => { try { return new Date(paper.published_date).toLocaleDateString() } catch (e) { return String(paper.published_date) } })()}</span>}
             {paper && paper.source_name && <span>· {paper.source_name}</span>}
           </div>
+          {snippetText && (
+            <p className="mt-3 text-sm leading-6 text-slate-600 line-clamp-3">{snippetText}</p>
+          )}
         </div>
         <div className="flex flex-col items-end gap-2 shrink-0">
           {paper.pdf_url && (
@@ -49,11 +56,11 @@ export default function DocumentResultCard({ paper, tables }) {
         <div className="border-t border-slate-100 p-5 space-y-5">
           <div>
             <h4 className="text-sm font-semibold text-slate-800 mb-2">Summary</h4>
-            <DocumentSummaryBlock summary={paper.summary} />
+            <DocumentSummaryBlock summary={paper.summary} loading={summaryLoading} />
           </div>
           <div>
             <h4 className="text-sm font-semibold text-slate-800 mb-2">Tables</h4>
-            <DocumentTablesBlock tables={docTables} />
+            <DocumentTablesBlock tables={docTables} compactByDefault />
           </div>
         </div>
       )}

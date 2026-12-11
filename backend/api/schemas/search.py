@@ -1,6 +1,11 @@
 from pydantic import BaseModel, Field
 
 
+class DocumentSummaryRequest(BaseModel):
+    query: str = Field(..., min_length=1)
+    document_id: str = Field(..., min_length=1)
+
+
 class SearchRequest(BaseModel):
     query: str = Field(
         min_length=3,
@@ -11,7 +16,16 @@ class SearchRequest(BaseModel):
         default=10,
         ge=1,
         le=50,
-        description="Maximum number of research papers to return.",
+        description="Maximum number of matching documents to return.",
+    )
+    include_summaries: bool = Field(
+        default=True,
+        description=(
+            "When false, return retrieval results promptly without LLM "
+            "summarization (summaries can be fetched per document via "
+            "POST /api/search/summary/). Defaults to true so existing "
+            "clients keep the previous full-response behaviour."
+        ),
     )
 
 

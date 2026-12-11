@@ -1,4 +1,7 @@
 
+import threading
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -12,10 +15,43 @@ from api.routes.research_gap import router as research_gap_router
 from api.routes.quick_tools import router as quick_tools_router
 
 
+def _warm_up_search_stack():
+    """Best-effort background warm-up of the CPU-bound search stack.
+
+    Runs in a daemon thread at startup so the first user search does
+    not pay cross-encoder model loading; failures are logged by the
+    warm-up helpers and never block or crash application startup.
+    """
+    try:
+        from search.cross_encoder_reranker import warm_up as warm_up_reranker
+
+        warm_up_reranker()
+    except Exception as exc:  # noqa: BLE001 - startup must stay available
+        print(f"[STARTUP WARM-UP FAILED] reranker: {exc}")
+
+    try:
+        from embeddings.embedding_service import warm_up_embedding_client
+
+        warm_up_embedding_client()
+    except Exception as exc:  # noqa: BLE001 - startup must stay available
+        print(f"[STARTUP WARM-UP FAILED] embedding client: {exc}")
+
+
+@asynccontextmanager
+async def lifespan(app):
+    threading.Thread(
+        target=_warm_up_search_stack,
+        name="search-stack-warm-up",
+        daemon=True,
+    ).start()
+    yield
+
+
 app = FastAPI(
     title="TopicDoc Finder API",
     description="Research paper discovery and semantic retrieval API.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 

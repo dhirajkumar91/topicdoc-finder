@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+
+from embeddings.embedding_service import MODEL_NAME as EMBEDDING_MODEL_NAME
 from embeddings.embedding_service import generate_query_embedding
 
 from database.search_repository import (
@@ -7,9 +10,19 @@ from database.search_repository import (
     semantic_table_search,
 )
 from search.evidence_filtering import filter_evidence_chunks
+from search.search_cache import get_cached_query_embedding
 
 
 RRF_K = 60
+
+
+def _get_query_embedding(query):
+    """Cached query embedding (same values as a fresh generation)."""
+    return get_cached_query_embedding(
+        query,
+        EMBEDDING_MODEL_NAME,
+        generate_query_embedding,
+    )
 
 
 def reciprocal_rank_fusion(
@@ -197,17 +210,24 @@ def search_documents(
     if candidate_limit <= 0:
         raise ValueError("Candidate limit must be greater than 0.")
 
-    query_embedding = generate_query_embedding(query)
+    query_embedding = _get_query_embedding(query)
 
-    semantic_results = semantic_search(
-        query_embedding=query_embedding,
-        limit=candidate_limit,
-    )
-
-    lexical_results = lexical_search(
-        query=query,
-        limit=candidate_limit,
-    )
+    # Semantic and lexical retrieval are independent; run them
+    # concurrently and collect in the original order so results,
+    # ranks, and RRF fusion are unchanged.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        semantic_future = executor.submit(
+            semantic_search,
+            query_embedding=query_embedding,
+            limit=candidate_limit,
+        )
+        lexical_future = executor.submit(
+            lexical_search,
+            query=query,
+            limit=candidate_limit,
+        )
+        semantic_results = semantic_future.result()
+        lexical_results = lexical_future.result()
 
     return reciprocal_rank_fusion(
         semantic_results=semantic_results,
@@ -277,19 +297,41 @@ def search_document_content(
         raise ValueError("Candidate limit must be greater than 0.")
 
     # Generate one query embedding and reuse it for both vector searches.
-    query_embedding = generate_query_embedding(query)
+    query_embedding = _get_query_embedding(query)
 
-    # Retrieve semantic passage candidates.
-    semantic_chunk_results = semantic_search(
-        query_embedding=query_embedding,
-        limit=candidate_limit,
-    )
+    # All four retrievals are independent (each opens its own DB
+    # session) and only depend on the query/embedding computed above.
+    # Run them concurrently; collect in the original submission order
+    # so candidate pools, ranks, evidence filtering, and RRF fusion
+    # downstream are exactly as before.
+    table_candidate_limit = max(table_limit * 3, 40)
 
-    # Retrieve lexical passage candidates independently.
-    lexical_chunk_results = lexical_search(
-        query=query,
-        limit=candidate_limit,
-    )
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        semantic_chunk_future = executor.submit(
+            semantic_search,
+            query_embedding=query_embedding,
+            limit=candidate_limit,
+        )
+        lexical_chunk_future = executor.submit(
+            lexical_search,
+            query=query,
+            limit=candidate_limit,
+        )
+        semantic_table_future = executor.submit(
+            semantic_table_search,
+            query_embedding=query_embedding,
+            limit=table_candidate_limit,
+        )
+        lexical_table_future = executor.submit(
+            lexical_table_search,
+            query=query,
+            limit=table_candidate_limit,
+        )
+
+        semantic_chunk_results = semantic_chunk_future.result()
+        lexical_chunk_results = lexical_chunk_future.result()
+        semantic_table_results = semantic_table_future.result()
+        lexical_table_results = lexical_table_future.result()
 
     # Fuse the full candidate pool first. Do not truncate to chunk_limit
     # here, because that would prevent lower-ranked documents from entering
@@ -308,17 +350,9 @@ def search_document_content(
     # yet: the cross-encoder must first reorder candidates by query relevance.
     chunk_results = usable_chunk_results
 
-    # Retrieve semantic and lexical table candidates and fuse them via RRF.
-    # Table diversification also happens downstream, after table reranking.
-    table_candidate_limit = max(table_limit * 3, 40)
-    semantic_table_results = semantic_table_search(
-        query_embedding=query_embedding,
-        limit=table_candidate_limit,
-    )
-    lexical_table_results = lexical_table_search(
-        query=query,
-        limit=table_candidate_limit,
-    )
+    # Fuse semantic and lexical table candidates via RRF (retrieved
+    # concurrently above). Table diversification also happens
+    # downstream, after table reranking.
     table_results = reciprocal_rank_fusion(
         semantic_results=semantic_table_results,
         lexical_results=lexical_table_results,

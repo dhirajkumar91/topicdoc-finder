@@ -10,6 +10,7 @@ from database.models import (
     DocumentTable,
 )
 from database.session import SessionLocal
+from search.search_cache import bump_corpus_version
 
 
 EMBEDDING_DIMENSION = 768
@@ -551,6 +552,10 @@ def save_document_content(
         session.add_all(page_records)
         session.add_all(chunk_records)
         session.add_all(table_records)
+
+    # Searchable corpus content changed (old content replaced above):
+    # previously cached search/summary results must not be served.
+    bump_corpus_version()
 
     return {
         "page_count": len(page_records),

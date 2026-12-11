@@ -1,11 +1,11 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import {
   Search,
   ChevronDown,
   ChevronUp,
   Loader2,
 } from 'lucide-react'
-import { searchKnowledgeBase } from '../services/searchService'
+import { getDocumentSummary, searchKnowledgeBase } from '../services/searchService'
 import DocumentResultCard from '../components/DocumentResultCard'
 import ErrorBoundary from '../components/ErrorBoundary'
 import { getTableDetails } from '../services/tableDetailsService'
@@ -622,11 +622,64 @@ export default function UserSearch() {
   const [tableDetailsLoading, setTableDetailsLoading] = useState({})
   const [tableDetailsErrors, setTableDetailsErrors] = useState({})
   const [expandedPassages, setExpandedPassages] = useState({})
+  const [summaryPending, setSummaryPending] = useState({})
+  const searchRunRef = useRef(0)
+
+  const fetchSummariesProgressively = async (searchQuery, docs, runId) => {
+    const pendingDocs = docs.filter((doc) => doc?.document_id && !doc.summary)
+    if (pendingDocs.length === 0) return
+
+    setSummaryPending(
+      Object.fromEntries(pendingDocs.map((doc) => [doc.document_id, true]))
+    )
+
+    let nextIndex = 0
+    const worker = async () => {
+      while (nextIndex < pendingDocs.length) {
+        if (searchRunRef.current !== runId) return
+
+        const doc = pendingDocs[nextIndex]
+        nextIndex += 1
+        const docId = doc.document_id
+
+        try {
+          const summary = await getDocumentSummary(searchQuery, docId)
+
+          if (searchRunRef.current !== runId) return
+
+          setResults((prev) =>
+            prev.map((paper) =>
+              paper.document_id === docId ? { ...paper, summary } : paper
+            )
+          )
+        } catch {
+          // Leave the summary empty (card shows its fallback once the
+          // skeleton clears); retrieval results are unaffected.
+        }
+
+        if (searchRunRef.current === runId) {
+          setSummaryPending((prev) => {
+            const next = { ...prev }
+            delete next[docId]
+            return next
+          })
+        }
+      }
+    }
+
+    await Promise.all(
+      Array.from({ length: Math.min(3, pendingDocs.length) }, worker)
+    )
+  }
 
   const handleSearch = async (e) => {
     e.preventDefault()
 
     if (!query.trim()) return
+
+    const searchQueryText = query.trim()
+    const runId = searchRunRef.current + 1
+    searchRunRef.current = runId
 
     setLoading(true)
     setError('')
@@ -643,20 +696,35 @@ export default function UserSearch() {
     setTableDetailsLoading({})
     setTableDetailsErrors({})
     setExpandedPassages({})
+    setSummaryPending({})
 
     try {
-      const data = await searchKnowledgeBase(query.trim())
+      // Fast first paint: retrieval results render promptly while
+      // per-document summaries are fetched progressively afterwards.
+      const data = await searchKnowledgeBase(searchQueryText, {
+        includeSummaries: false,
+      })
 
-      setResults(data.results || [])
+      if (searchRunRef.current !== runId) return
+
+      const initialResults = data.results || []
+
+      setResults(initialResults)
       setTotalResults(data.total_results || 0)
 
       setRelevantTables(data.relevant_tables || [])
 
       setHasSearched(true)
+
+      void fetchSummariesProgressively(searchQueryText, initialResults, runId)
     } catch (err) {
-      setError(err.message || 'Something went wrong.')
+      if (searchRunRef.current === runId) {
+        setError(err.message || 'Something went wrong.')
+      }
     } finally {
-      setLoading(false)
+      if (searchRunRef.current === runId) {
+        setLoading(false)
+      }
     }
   }
 
@@ -776,11 +844,29 @@ export default function UserSearch() {
         </div>
       )}
 
-      {/* Loading */}
+      {/* Loading skeleton while retrieval runs */}
       {loading && (
-        <div className="py-20 flex flex-col items-center text-slate-500">
-          <Loader2 size={32} className="animate-spin text-indigo-600 mb-4" />
-          <p className="text-sm">Searching documents and tables...</p>
+        <div className="space-y-4" aria-busy="true" aria-label="Searching documents">
+          <div className="flex items-center gap-2 text-slate-500">
+            <Loader2 size={18} className="animate-spin text-indigo-600" />
+            <p className="text-sm">Searching documents and tables...</p>
+          </div>
+          {[0, 1, 2].map((index) => (
+            <div
+              key={index}
+              className="bg-white border border-slate-200 rounded-2xl shadow-sm p-5 animate-pulse"
+            >
+              <div className="flex items-start gap-4">
+                <div className="h-10 w-10 rounded-xl bg-slate-200 shrink-0" />
+                <div className="flex-1 space-y-3">
+                  <div className="h-4 rounded bg-slate-200 w-2/3" />
+                  <div className="h-3 rounded bg-slate-200 w-1/3" />
+                  <div className="h-3 rounded bg-slate-100 w-full" />
+                  <div className="h-3 rounded bg-slate-100 w-5/6" />
+                </div>
+              </div>
+            </div>
+          ))}
         </div>
       )}
 
@@ -801,6 +887,7 @@ export default function UserSearch() {
                     key={paper.document_id}
                     paper={paper}
                     tables={relevantTables}
+                    summaryLoading={Boolean(summaryPending[paper.document_id])}
                   />
                 ))}
               </div>

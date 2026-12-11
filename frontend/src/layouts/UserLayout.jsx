@@ -97,7 +97,7 @@ export default function UserLayout() {
 
   useEffect(() => {
     setIsMobileOpen(false)
-  }
+  }, [location.pathname])
 
   useEffect(() => {
     if (!isMobileOpen) return undefined

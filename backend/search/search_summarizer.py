@@ -1719,7 +1719,7 @@ def _extractive_summary(query, results, tables, document_evidence):
 # --------------------------------------------------
 
 
-def build_summary(query, results, tables, total_results=0):
+def build_summary(query, results, tables, total_results=0, document_evidence=None):
     """Build a query-aligned summary for search results.
 
     Never raises: model failures fall back to an extractive summary, and an
@@ -1728,6 +1728,12 @@ def build_summary(query, results, tables, total_results=0):
     When ``total_results > 0``, never returns ``status: "unavailable"``
     unless summarization is explicitly disabled via
     ``SUMMARIZATION_ENABLED=false``.
+
+    ``document_evidence`` may carry evidence preloaded once for several
+    documents (see :func:`load_full_document_evidence`); when omitted it
+    is loaded here exactly as before. Passing it only avoids repeated
+    identical database loads — prompts, evidence selection, generation,
+    and fallbacks are unchanged.
 
     Returns a dict matching api.schemas.search.SearchSummary.
     """
@@ -1772,7 +1778,11 @@ def build_summary(query, results, tables, total_results=0):
         for doc in results
         if doc.get("document_id") is not None
     ]
-    document_evidence = load_full_document_evidence(doc_ids, query_stripped)
+    document_evidence = (
+        document_evidence
+        if document_evidence is not None
+        else load_full_document_evidence(doc_ids, query_stripped)
+    )
 
     # Stage 2: extract per-document evidence for context + reduce.
     per_document_evidence = []

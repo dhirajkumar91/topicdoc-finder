@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 
 from database.models import Document
 from database.session import SessionLocal
+from search.search_cache import bump_corpus_version
 
 
 def calculate_file_hash(file_path):
@@ -99,6 +100,8 @@ def save_document_metadata(
         try:
             session.add(document)
             session.commit()
+
+            bump_corpus_version()
 
             return {
                 "status": "saved",
@@ -212,6 +215,10 @@ def update_document_processing_status(
         document.processing_error = processing_error
 
         session.commit()
+
+        # Status transitions (completed/failed/pending) change which
+        # documents are searchable; invalidate cached search results.
+        bump_corpus_version()
 
         return True
 
@@ -474,6 +481,10 @@ def prepare_all_documents_for_reprocessing():
         )
 
         total = result.rowcount or 0
+
+        if total:
+            # Completed documents leave the searchable corpus.
+            bump_corpus_version()
 
         return {
             "status": "ready",

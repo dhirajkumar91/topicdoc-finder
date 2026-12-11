@@ -54,6 +54,16 @@ def generate_document_embedding(text, title=None):
     return embedding
 
 
+def warm_up_embedding_client():
+    """Ensure the shared Gemini embedding client exists (no network call).
+
+    The client is a process-wide singleton created at import time; this
+    simply reports whether it is available so startup warm-up can touch
+    it without paying a live embedding request.
+    """
+    return _get_embedding_client() is not None
+
+
 def generate_query_embedding(query):
     """
     Generate an embedding for a user's search query.

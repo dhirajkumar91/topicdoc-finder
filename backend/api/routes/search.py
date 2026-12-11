@@ -1,12 +1,31 @@
+import copy
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
 
-from api.schemas.search import SearchRequest, SearchResponse
+from api.schemas.search import (
+    DocumentSummaryRequest,
+    SearchRequest,
+    SearchResponse,
+    SearchSummary,
+)
+from database.search_repository import (
+    get_document_metadata,
+    get_document_tables,
+)
 from search.document_search_service import search_research_papers
-from search.search_summarizer import build_summary
-
+from search.search_cache import (
+    cache_document_summary,
+    cache_search_result,
+    get_cached_document_summary,
+    get_cached_search_result,
+)
+from search.search_summarizer import (
+    build_summary,
+    load_full_document_evidence,
+)
 
 router = APIRouter()
 
@@ -127,9 +146,169 @@ def serialize_table(table):
     return serialize_value(preview)
 
 
+def _fallback_summary(message):
+    return {
+        "status": "extractive",
+        "model_used": None,
+        "executive_synthesis": message,
+        "key_findings_methods_quantitative_highlights": "Not supported by the retrieved evidence.",
+        "research_gaps_limitations": "Not supported by the retrieved evidence.",
+        "actionable_research_directions": "Not supported by the retrieved evidence.",
+        "citations": [],
+    }
+
+
+def _preload_document_evidence(document_results, query):
+    """Load full evidence once for all matched documents (or None on failure).
+
+    ``build_summary`` falls back to loading evidence itself when this
+    returns None, preserving previous behaviour exactly.
+    """
+    doc_ids = [
+        str(paper.get("document_id"))
+        for paper in document_results
+        if paper.get("document_id") is not None
+    ]
+    if not doc_ids:
+        return None
+
+    try:
+        return load_full_document_evidence(doc_ids, query)
+    except Exception:
+        return None
+
+
+def _build_summaries(query, document_results, table_results, total_results):
+    """Overall + per-document summaries, generated concurrently.
+
+    Each summary is built from exactly the same inputs (query, results,
+    tables, and per-document evidence) as the previous sequential loop;
+    only the independent generations overlap in time and are collected
+    back in the original order. Evidence is loaded once and each call
+    receives its own deep copy, so isolation is identical to before.
+    """
+    evidence = _preload_document_evidence(document_results, query)
+
+    overall_evidence = copy.deepcopy(evidence) if evidence is not None else None
+
+    per_doc_jobs = []
+    for paper in document_results:
+        doc_id = str(paper.get("document_id", ""))
+        doc_tables = [
+            table for table in table_results
+            if str(table.get("document_id")) == doc_id
+        ]
+        doc_evidence = None
+        if evidence is not None:
+            doc_evidence = {doc_id: copy.deepcopy(evidence.get(doc_id, {}))}
+        per_doc_jobs.append((doc_id, paper, doc_tables, doc_evidence))
+
+    def build_overall():
+        try:
+            return build_summary(
+                query=query,
+                results=document_results,
+                tables=table_results,
+                total_results=total_results,
+                document_evidence=overall_evidence,
+            )
+        except Exception:
+            return _fallback_summary(
+                "Summarization fell back to extractive mode for this request due to an error."
+            )
+
+    def build_per_document(doc_id, paper, doc_tables, doc_evidence):
+        try:
+            return build_summary(
+                query=query,
+                results=[paper],
+                tables=doc_tables,
+                total_results=1 if paper else 0,
+                document_evidence=doc_evidence,
+            )
+        except Exception:
+            return _fallback_summary(
+                "Summarization fell back to extractive mode due to an error."
+            )
+
+    workers = max(1, min(4, 1 + len(per_doc_jobs)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        overall_future = executor.submit(build_overall)
+        per_doc_futures = [
+            executor.submit(build_per_document, doc_id, paper, doc_tables, doc_evidence)
+            for doc_id, paper, doc_tables, doc_evidence in per_doc_jobs
+        ]
+        summary = overall_future.result()
+        per_document_summaries = {
+            doc_id: future.result()
+            for (doc_id, _, _, _), future in zip(per_doc_jobs, per_doc_futures)
+        }
+
+    return summary, per_document_summaries
+
+
+def _build_document_summary(query, document_id):
+    """Build (or fetch from cache) the summary for one document on demand."""
+    cached = get_cached_document_summary(query, document_id)
+    if cached is not None:
+        return cached
+
+    metadata = get_document_metadata(document_id)
+    if metadata is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found.",
+        )
+
+    tables_by_doc = get_document_tables([str(document_id)]) or {}
+    doc_tables = tables_by_doc.get(str(document_id), [])
+
+    document = serialize_value(dict(metadata))
+    document["relevant_passages"] = []
+
+    evidence = _preload_document_evidence([document], query)
+
+    summary = build_summary(
+        query=query,
+        results=[document],
+        tables=doc_tables,
+        total_results=1,
+        document_evidence=evidence,
+    )
+
+    serialized_summary = serialize_value(summary)
+    cache_document_summary(query, document_id, serialized_summary)
+    return serialized_summary
+
+
+@router.post("/summary/", response_model=SearchSummary, response_model_exclude_none=True)
+def document_summary_endpoint(request: DocumentSummaryRequest):
+    """Return the per-document summary for progressive search rendering."""
+    try:
+        return _build_document_summary(
+            query=request.query.strip(),
+            document_id=request.document_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="An error occurred while summarizing the document.",
+        ) from exc
+
+
 @router.post("/", response_model=SearchResponse, response_model_exclude_none=True)
 def search_endpoint(request: SearchRequest):
     try:
+        cached_payload = get_cached_search_result(
+            request.query,
+            limit=request.limit,
+            include_summaries=request.include_summaries,
+        )
+        if cached_payload is not None:
+            return cached_payload
+
         search_data = search_research_papers(
             query=request.query,
             limit=request.limit,
@@ -151,60 +330,37 @@ def search_endpoint(request: SearchRequest):
             for table in table_results
         ]
 
-        # Generate the overall summary FIRST so it gets priority access to the
-        # LLM rate-limit slot before per-document calls consume retries/time.
-        try:
-            summary = build_summary(
+        if request.include_summaries:
+            # Overall + per-document summaries from identical inputs as
+            # before; independent generations now overlap instead of
+            # running strictly one after another.
+            summary, per_document_summaries = _build_summaries(
                 query=request.query.strip(),
-                results=document_results,
-                tables=table_results,
+                document_results=document_results,
+                table_results=table_results,
                 total_results=len(serialized_results),
             )
-        except Exception:
-            # Summarization must never degrade search results.
+
+            for serialized, paper in zip(serialized_results, document_results):
+                doc_id = str(paper.get("document_id", ""))
+                serialized["summary"] = per_document_summaries.get(doc_id)
+        else:
+            # Deferred summaries: retrieval results return promptly and
+            # per-document summaries are fetched on demand afterwards.
             summary = {
-                "status": "extractive",
+                "status": "unavailable",
                 "model_used": None,
-                "executive_synthesis": "Summarization fell back to extractive mode for this request due to an error.",
-                "key_findings_methods_quantitative_highlights": "Not supported by the retrieved evidence.",
-                "research_gaps_limitations": "Not supported by the retrieved evidence.",
-                "actionable_research_directions": "Not supported by the retrieved evidence.",
+                "executive_synthesis": "",
+                "key_findings_methods_quantitative_highlights": "",
+                "research_gaps_limitations": "",
+                "actionable_research_directions": "",
                 "citations": [],
             }
 
-        # Generate a per-document summary for each matched document, grounded
-        # in that document's full stored chunks and tables.
-        per_document_summaries = {}
-        for paper in document_results:
-            doc_id = str(paper.get("document_id", ""))
-            doc_tables = [
-                t for t in table_results
-                if str(t.get("document_id")) == doc_id
-            ]
-            try:
-                per_document_summaries[doc_id] = build_summary(
-                    query=request.query.strip(),
-                    results=[paper],
-                    tables=doc_tables,
-                    total_results=1 if paper else 0,
-                )
-            except Exception:
-                per_document_summaries[doc_id] = {
-                    "status": "extractive",
-                    "model_used": None,
-                    "executive_synthesis": "Summarization fell back to extractive mode due to an error.",
-                    "key_findings_methods_quantitative_highlights": "Not supported by the retrieved evidence.",
-                    "research_gaps_limitations": "Not supported by the retrieved evidence.",
-                    "actionable_research_directions": "Not supported by the retrieved evidence.",
-                    "citations": [],
-                }
+            for serialized in serialized_results:
+                serialized["summary"] = None
 
-        # Attach per-document summary to each serialized result.
-        for serialized, paper in zip(serialized_results, document_results):
-            doc_id = str(paper.get("document_id", ""))
-            serialized["summary"] = per_document_summaries.get(doc_id)
-
-        return {
+        payload = {
             "query": request.query.strip(),
             "total_results": len(serialized_results),
             "results": serialized_results,
@@ -212,6 +368,18 @@ def search_endpoint(request: SearchRequest):
             "relevant_tables": serialized_tables,
             "summary": summary,
         }
+
+        cache_search_result(
+            request.query,
+            payload,
+            limit=request.limit,
+            include_summaries=request.include_summaries,
+        )
+
+        return payload
+
+    except HTTPException:
+        raise
 
     except ValueError as exc:
         raise HTTPException(

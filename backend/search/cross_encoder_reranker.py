@@ -58,6 +58,22 @@ def _get_model():
     return _model
 
 
+def warm_up():
+    """Load the cross-encoder once (best effort) so the first search is warm.
+
+    Returns True when the model is loaded. Failures are reported to the
+    caller instead of raised so application startup is never blocked or
+    crashed by a model-download problem; the first real search will
+    surface the same error through the normal reranking path.
+    """
+    try:
+        _get_model()
+        return True
+    except Exception as exc:  # noqa: BLE001 - warm-up must be best effort
+        print(f"[RERANKER WARM-UP FAILED] {exc}")
+        return False
+
+
 def _clean_text(value: Any) -> str:
     """Return a normalized single-line string for cross-encoder scoring."""
     if isinstance(value, (list, tuple)):
