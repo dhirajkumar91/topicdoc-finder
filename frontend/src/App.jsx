@@ -1,6 +1,6 @@
 import { BrowserRouter, Routes, Route } from 'react-router-dom'
 
-import UserSearch from './pages/UserSearch'
+import SearchWorkspace from './pages/SearchWorkspace'
 import ResearchDiscovery from './pages/ResearchDiscovery'
 import Documents from './pages/Documents'
 import AdminLayout from './layouts/AdminLayout'
@@ -16,7 +16,9 @@ function App() {
       <Routes>
         {/* User workspace */}
         <Route element={<UserLayout />}>
-          <Route path="/" element={<UserSearch />} />
+          <Route path="/" element={<SearchWorkspace />} />
+          {/* A saved search opened from Recents */}
+          <Route path="/research/:sessionId" element={<SearchWorkspace />} />
           <Route path="/paper-analysis" element={<PaperAnalysis />} />
           <Route path="/paper-gap-analyzer" element={<PaperGapAnalyzer />} />
           <Route path="/cross-paper-analysis" element={<CrossPaperAnalysis />} />

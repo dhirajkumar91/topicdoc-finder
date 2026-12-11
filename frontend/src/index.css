@@ -11,19 +11,387 @@ body {
   font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
-/* Keep the project workbench aligned with the rest of the light workspace. */
+/* Research results enter one after another. */
+@keyframes result-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-result-enter {
+  animation: result-enter 320ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+/* "Thinking" shimmer for the agent's active step. */
+@keyframes text-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+.text-shimmer {
+  background: linear-gradient(90deg, #4338ca 0%, #4338ca 40%, #a5b4fc 50%, #4338ca 60%, #4338ca 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: text-shimmer 1.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-result-enter,
+  .text-shimmer {
+    animation: none;
+  }
+
+  .text-shimmer {
+    color: inherit;
+    background: none;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Dark mode (every page). useTheme puts .dark on <body>, below
+   :root, so :root still holds the light palette for the restore rule.
+
+   Tailwind v4 utilities read their colours from CSS variables, so dark mode
+   swaps the palette instead of adding dark: classes everywhere: surfaces
+   (white, slate-50..200) turn dark, slate text turns light, and the light
+   tints of each accent (50..200) become dark tints while text shades
+   (700..950) become light. Accent fills (300..600) stay as they are.
+   ------------------------------------------------------------------------ */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* The light palette, kept for the restore rule below. */
+:root {
+  --light-white: var(--color-white);
+  --light-slate-50: var(--color-slate-50);
+  --light-slate-100: var(--color-slate-100);
+  --light-slate-200: var(--color-slate-200);
+  --light-slate-300: var(--color-slate-300);
+  --light-slate-400: var(--color-slate-400);
+  --light-slate-500: var(--color-slate-500);
+  --light-slate-600: var(--color-slate-600);
+  --light-slate-700: var(--color-slate-700);
+  --light-slate-800: var(--color-slate-800);
+  --light-slate-900: var(--color-slate-900);
+  --light-slate-950: var(--color-slate-950);
+  --light-indigo-50: var(--color-indigo-50);
+  --light-indigo-100: var(--color-indigo-100);
+  --light-indigo-200: var(--color-indigo-200);
+  --light-indigo-700: var(--color-indigo-700);
+  --light-indigo-800: var(--color-indigo-800);
+  --light-indigo-900: var(--color-indigo-900);
+  --light-indigo-950: var(--color-indigo-950);
+  --light-blue-50: var(--color-blue-50);
+  --light-blue-100: var(--color-blue-100);
+  --light-blue-200: var(--color-blue-200);
+  --light-blue-700: var(--color-blue-700);
+  --light-blue-800: var(--color-blue-800);
+  --light-blue-900: var(--color-blue-900);
+  --light-blue-950: var(--color-blue-950);
+  --light-sky-50: var(--color-sky-50);
+  --light-sky-100: var(--color-sky-100);
+  --light-sky-200: var(--color-sky-200);
+  --light-sky-700: var(--color-sky-700);
+  --light-sky-800: var(--color-sky-800);
+  --light-sky-900: var(--color-sky-900);
+  --light-sky-950: var(--color-sky-950);
+  --light-cyan-50: var(--color-cyan-50);
+  --light-cyan-100: var(--color-cyan-100);
+  --light-cyan-200: var(--color-cyan-200);
+  --light-cyan-700: var(--color-cyan-700);
+  --light-cyan-800: var(--color-cyan-800);
+  --light-cyan-900: var(--color-cyan-900);
+  --light-cyan-950: var(--color-cyan-950);
+  --light-emerald-50: var(--color-emerald-50);
+  --light-emerald-100: var(--color-emerald-100);
+  --light-emerald-200: var(--color-emerald-200);
+  --light-emerald-700: var(--color-emerald-700);
+  --light-emerald-800: var(--color-emerald-800);
+  --light-emerald-900: var(--color-emerald-900);
+  --light-emerald-950: var(--color-emerald-950);
+  --light-green-50: var(--color-green-50);
+  --light-green-100: var(--color-green-100);
+  --light-green-200: var(--color-green-200);
+  --light-green-700: var(--color-green-700);
+  --light-green-800: var(--color-green-800);
+  --light-green-900: var(--color-green-900);
+  --light-green-950: var(--color-green-950);
+  --light-amber-50: var(--color-amber-50);
+  --light-amber-100: var(--color-amber-100);
+  --light-amber-200: var(--color-amber-200);
+  --light-amber-700: var(--color-amber-700);
+  --light-amber-800: var(--color-amber-800);
+  --light-amber-900: var(--color-amber-900);
+  --light-amber-950: var(--color-amber-950);
+  --light-red-50: var(--color-red-50);
+  --light-red-100: var(--color-red-100);
+  --light-red-200: var(--color-red-200);
+  --light-red-700: var(--color-red-700);
+  --light-red-800: var(--color-red-800);
+  --light-red-900: var(--color-red-900);
+  --light-red-950: var(--color-red-950);
+  --light-rose-50: var(--color-rose-50);
+  --light-rose-100: var(--color-rose-100);
+  --light-rose-200: var(--color-rose-200);
+  --light-rose-700: var(--color-rose-700);
+  --light-rose-800: var(--color-rose-800);
+  --light-rose-900: var(--color-rose-900);
+  --light-rose-950: var(--color-rose-950);
+  --light-violet-50: var(--color-violet-50);
+  --light-violet-100: var(--color-violet-100);
+  --light-violet-200: var(--color-violet-200);
+  --light-violet-700: var(--color-violet-700);
+  --light-violet-800: var(--color-violet-800);
+  --light-violet-900: var(--color-violet-900);
+  --light-violet-950: var(--color-violet-950);
+  --light-purple-50: var(--color-purple-50);
+  --light-purple-100: var(--color-purple-100);
+  --light-purple-200: var(--color-purple-200);
+  --light-purple-700: var(--color-purple-700);
+  --light-purple-800: var(--color-purple-800);
+  --light-purple-900: var(--color-purple-900);
+  --light-purple-950: var(--color-purple-950);
+}
+
+html:has(> body.dark) {
+  color-scheme: dark;
+  background-color: #131314;
+}
+
+.dark {
+  --color-white: #1e1f20;
+  --color-slate-50: #131314;
+  --color-slate-100: #282a2c;
+  --color-slate-200: #333537;
+  --color-slate-300: #444746;
+  --color-slate-400: #80868b;
+  --color-slate-500: #9aa0a6;
+  --color-slate-600: #bdc1c6;
+  --color-slate-700: #d3d6da;
+  --color-slate-800: #e3e3e3;
+  --color-slate-900: #ececec;
+  --color-slate-950: #f5f5f5;
+  --color-indigo-50: color-mix(in oklab, #6366f1 6%, #282a2c);
+  --color-indigo-100: color-mix(in oklab, #6366f1 12%, #282a2c);
+  --color-indigo-200: color-mix(in oklab, #6366f1 26%, #1e1f20);
+  --color-indigo-700: #a5b4fc;
+  --color-indigo-800: #c7d2fe;
+  --color-indigo-900: #e0e7ff;
+  --color-indigo-950: color-mix(in oklab, #e0e7ff 50%, #fff);
+  --color-blue-50: color-mix(in oklab, #3b82f6 9%, #1e1f20);
+  --color-blue-100: color-mix(in oklab, #3b82f6 15%, #1e1f20);
+  --color-blue-200: color-mix(in oklab, #3b82f6 26%, #1e1f20);
+  --color-blue-700: #93c5fd;
+  --color-blue-800: #bfdbfe;
+  --color-blue-900: #dbeafe;
+  --color-blue-950: color-mix(in oklab, #dbeafe 50%, #fff);
+  --color-sky-50: color-mix(in oklab, #0ea5e9 9%, #1e1f20);
+  --color-sky-100: color-mix(in oklab, #0ea5e9 15%, #1e1f20);
+  --color-sky-200: color-mix(in oklab, #0ea5e9 26%, #1e1f20);
+  --color-sky-700: #7dd3fc;
+  --color-sky-800: #bae6fd;
+  --color-sky-900: #e0f2fe;
+  --color-sky-950: color-mix(in oklab, #e0f2fe 50%, #fff);
+  --color-cyan-50: color-mix(in oklab, #06b6d4 9%, #1e1f20);
+  --color-cyan-100: color-mix(in oklab, #06b6d4 15%, #1e1f20);
+  --color-cyan-200: color-mix(in oklab, #06b6d4 26%, #1e1f20);
+  --color-cyan-700: #67e8f9;
+  --color-cyan-800: #a5f3fc;
+  --color-cyan-900: #cffafe;
+  --color-cyan-950: color-mix(in oklab, #cffafe 50%, #fff);
+  --color-emerald-50: color-mix(in oklab, #10b981 9%, #1e1f20);
+  --color-emerald-100: color-mix(in oklab, #10b981 15%, #1e1f20);
+  --color-emerald-200: color-mix(in oklab, #10b981 26%, #1e1f20);
+  --color-emerald-700: #6ee7b7;
+  --color-emerald-800: #a7f3d0;
+  --color-emerald-900: #d1fae5;
+  --color-emerald-950: color-mix(in oklab, #d1fae5 50%, #fff);
+  --color-green-50: color-mix(in oklab, #22c55e 9%, #1e1f20);
+  --color-green-100: color-mix(in oklab, #22c55e 15%, #1e1f20);
+  --color-green-200: color-mix(in oklab, #22c55e 26%, #1e1f20);
+  --color-green-700: #86efac;
+  --color-green-800: #bbf7d0;
+  --color-green-900: #dcfce7;
+  --color-green-950: color-mix(in oklab, #dcfce7 50%, #fff);
+  --color-amber-50: color-mix(in oklab, #f59e0b 9%, #1e1f20);
+  --color-amber-100: color-mix(in oklab, #f59e0b 15%, #1e1f20);
+  --color-amber-200: color-mix(in oklab, #f59e0b 26%, #1e1f20);
+  --color-amber-700: #fcd34d;
+  --color-amber-800: #fde68a;
+  --color-amber-900: #fef3c7;
+  --color-amber-950: color-mix(in oklab, #fef3c7 50%, #fff);
+  --color-red-50: color-mix(in oklab, #ef4444 9%, #1e1f20);
+  --color-red-100: color-mix(in oklab, #ef4444 15%, #1e1f20);
+  --color-red-200: color-mix(in oklab, #ef4444 26%, #1e1f20);
+  --color-red-700: #fca5a5;
+  --color-red-800: #fecaca;
+  --color-red-900: #fee2e2;
+  --color-red-950: color-mix(in oklab, #fee2e2 50%, #fff);
+  --color-rose-50: color-mix(in oklab, #f43f5e 9%, #1e1f20);
+  --color-rose-100: color-mix(in oklab, #f43f5e 15%, #1e1f20);
+  --color-rose-200: color-mix(in oklab, #f43f5e 26%, #1e1f20);
+  --color-rose-700: #fda4af;
+  --color-rose-800: #fecdd3;
+  --color-rose-900: #ffe4e6;
+  --color-rose-950: color-mix(in oklab, #ffe4e6 50%, #fff);
+  --color-violet-50: color-mix(in oklab, #8b5cf6 9%, #1e1f20);
+  --color-violet-100: color-mix(in oklab, #8b5cf6 15%, #1e1f20);
+  --color-violet-200: color-mix(in oklab, #8b5cf6 26%, #1e1f20);
+  --color-violet-700: #c4b5fd;
+  --color-violet-800: #ddd6fe;
+  --color-violet-900: #ede9fe;
+  --color-violet-950: color-mix(in oklab, #ede9fe 50%, #fff);
+  --color-purple-50: color-mix(in oklab, #a855f7 9%, #1e1f20);
+  --color-purple-100: color-mix(in oklab, #a855f7 15%, #1e1f20);
+  --color-purple-200: color-mix(in oklab, #a855f7 26%, #1e1f20);
+  --color-purple-700: #d8b4fe;
+  --color-purple-800: #e9d5ff;
+  --color-purple-900: #f3e8ff;
+  --color-purple-950: color-mix(in oklab, #f3e8ff 50%, #fff);
+}
+
+/* White text sits on a solid colour (buttons, badges, the question bubble)
+   that already works in both modes: keep the original palette there. The
+   project workbench restyles its white text itself, so it is excluded. */
+.dark .text-white:not(:disabled, .project-workspace *),
+.dark [class*="bg-slate-950/"] {
+  --color-white: var(--light-white);
+  --color-slate-50: var(--light-slate-50);
+  --color-slate-100: var(--light-slate-100);
+  --color-slate-200: var(--light-slate-200);
+  --color-slate-300: var(--light-slate-300);
+  --color-slate-400: var(--light-slate-400);
+  --color-slate-500: var(--light-slate-500);
+  --color-slate-600: var(--light-slate-600);
+  --color-slate-700: var(--light-slate-700);
+  --color-slate-800: var(--light-slate-800);
+  --color-slate-900: var(--light-slate-900);
+  --color-slate-950: var(--light-slate-950);
+  --color-indigo-50: var(--light-indigo-50);
+  --color-indigo-100: var(--light-indigo-100);
+  --color-indigo-200: var(--light-indigo-200);
+  --color-indigo-700: var(--light-indigo-700);
+  --color-indigo-800: var(--light-indigo-800);
+  --color-indigo-900: var(--light-indigo-900);
+  --color-indigo-950: var(--light-indigo-950);
+  --color-blue-50: var(--light-blue-50);
+  --color-blue-100: var(--light-blue-100);
+  --color-blue-200: var(--light-blue-200);
+  --color-blue-700: var(--light-blue-700);
+  --color-blue-800: var(--light-blue-800);
+  --color-blue-900: var(--light-blue-900);
+  --color-blue-950: var(--light-blue-950);
+  --color-sky-50: var(--light-sky-50);
+  --color-sky-100: var(--light-sky-100);
+  --color-sky-200: var(--light-sky-200);
+  --color-sky-700: var(--light-sky-700);
+  --color-sky-800: var(--light-sky-800);
+  --color-sky-900: var(--light-sky-900);
+  --color-sky-950: var(--light-sky-950);
+  --color-cyan-50: var(--light-cyan-50);
+  --color-cyan-100: var(--light-cyan-100);
+  --color-cyan-200: var(--light-cyan-200);
+  --color-cyan-700: var(--light-cyan-700);
+  --color-cyan-800: var(--light-cyan-800);
+  --color-cyan-900: var(--light-cyan-900);
+  --color-cyan-950: var(--light-cyan-950);
+  --color-emerald-50: var(--light-emerald-50);
+  --color-emerald-100: var(--light-emerald-100);
+  --color-emerald-200: var(--light-emerald-200);
+  --color-emerald-700: var(--light-emerald-700);
+  --color-emerald-800: var(--light-emerald-800);
+  --color-emerald-900: var(--light-emerald-900);
+  --color-emerald-950: var(--light-emerald-950);
+  --color-green-50: var(--light-green-50);
+  --color-green-100: var(--light-green-100);
+  --color-green-200: var(--light-green-200);
+  --color-green-700: var(--light-green-700);
+  --color-green-800: var(--light-green-800);
+  --color-green-900: var(--light-green-900);
+  --color-green-950: var(--light-green-950);
+  --color-amber-50: var(--light-amber-50);
+  --color-amber-100: var(--light-amber-100);
+  --color-amber-200: var(--light-amber-200);
+  --color-amber-700: var(--light-amber-700);
+  --color-amber-800: var(--light-amber-800);
+  --color-amber-900: var(--light-amber-900);
+  --color-amber-950: var(--light-amber-950);
+  --color-red-50: var(--light-red-50);
+  --color-red-100: var(--light-red-100);
+  --color-red-200: var(--light-red-200);
+  --color-red-700: var(--light-red-700);
+  --color-red-800: var(--light-red-800);
+  --color-red-900: var(--light-red-900);
+  --color-red-950: var(--light-red-950);
+  --color-rose-50: var(--light-rose-50);
+  --color-rose-100: var(--light-rose-100);
+  --color-rose-200: var(--light-rose-200);
+  --color-rose-700: var(--light-rose-700);
+  --color-rose-800: var(--light-rose-800);
+  --color-rose-900: var(--light-rose-900);
+  --color-rose-950: var(--light-rose-950);
+  --color-violet-50: var(--light-violet-50);
+  --color-violet-100: var(--light-violet-100);
+  --color-violet-200: var(--light-violet-200);
+  --color-violet-700: var(--light-violet-700);
+  --color-violet-800: var(--light-violet-800);
+  --color-violet-900: var(--light-violet-900);
+  --color-violet-950: var(--light-violet-950);
+  --color-purple-50: var(--light-purple-50);
+  --color-purple-100: var(--light-purple-100);
+  --color-purple-200: var(--light-purple-200);
+  --color-purple-700: var(--light-purple-700);
+  --color-purple-800: var(--light-purple-800);
+  --color-purple-900: var(--light-purple-900);
+  --color-purple-950: var(--light-purple-950);
+}
+
+/* Disabled solid buttons keep their white label. */
+.dark .text-white:disabled:not(.project-workspace *) {
+  --color-white: var(--light-white);
+}
+
+/* -600 accent text is too dim on dark surfaces: show the -400 shade instead.
+   Set as a variable so hover/focus colour classes still apply normally. */
+.dark .text-indigo-600 { --color-indigo-600: var(--color-indigo-400); }
+.dark .text-blue-600 { --color-blue-600: var(--color-blue-400); }
+.dark .text-sky-600 { --color-sky-600: var(--color-sky-400); }
+.dark .text-cyan-600 { --color-cyan-600: var(--color-cyan-400); }
+.dark .text-emerald-600 { --color-emerald-600: var(--color-emerald-400); }
+.dark .text-green-600 { --color-green-600: var(--color-green-400); }
+.dark .text-amber-600 { --color-amber-600: var(--color-amber-400); }
+.dark .text-red-600 { --color-red-600: var(--color-red-400); }
+.dark .text-rose-600 { --color-rose-600: var(--color-rose-400); }
+.dark .text-violet-600 { --color-violet-600: var(--color-violet-400); }
+.dark .text-purple-600 { --color-purple-600: var(--color-purple-400); }
+
+.dark .text-shimmer {
+  background-image: linear-gradient(90deg, #a5b4fc 0%, #a5b4fc 40%, #eef2ff 50%, #a5b4fc 60%, #a5b4fc 100%);
+}
+
+/* Keep the project workbench aligned with the rest of the workspace (light or dark). */
 .project-workspace [class*="bg-[#"],
 .project-workspace [class*="bg-slate-900"],
 .project-workspace [class*="bg-slate-800"],
 .project-workspace [class*="bg-slate-700"],
 .project-workspace [class*="bg-white/["] {
-  background-color: #fff !important;
+  background-color: var(--color-white) !important;
 }
 
 .project-workspace [class*="bg-cyan-400/"],
 .project-workspace [class*="bg-cyan-500/"],
 .project-workspace [class*="bg-indigo-500/"] {
-  background-color: #eef2ff !important;
+  background-color: var(--color-indigo-50) !important;
 }
 
 .project-workspace [class~="bg-cyan-400"],
@@ -35,30 +403,30 @@ body {
 .project-workspace [class*="text-slate-100"],
 .project-workspace [class*="text-slate-200"],
 .project-workspace [class*="text-slate-300"] {
-  color: #334155 !important;
+  color: var(--color-slate-700) !important;
 }
 
 .project-workspace [class*="text-cyan-"] {
-  color: #4f46e5 !important;
+  color: var(--color-indigo-700) !important;
 }
 
 .project-workspace [class*="text-slate-400"] {
-  color: #64748b !important;
+  color: var(--color-slate-500) !important;
 }
 
 .project-workspace [class*="text-emerald-300"] {
-  color: #047857 !important;
+  color: var(--color-emerald-700) !important;
 }
 
 .project-workspace [class*="text-rose-300"] {
-  color: #be123c !important;
+  color: var(--color-rose-700) !important;
 }
 
 .project-workspace [class*="border-slate-700"],
 .project-workspace [class*="border-slate-800"],
 .project-workspace [class*="border-cyan-"],
 .project-workspace [class*="border-white/"] {
-  border-color: #e2e8f0 !important;
+  border-color: var(--color-slate-200) !important;
 }
 
 .project-workspace [class*="bg-gradient-to-r"] {

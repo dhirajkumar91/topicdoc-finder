@@ -4,6 +4,14 @@ from pydantic import BaseModel, Field
 class DocumentSummaryRequest(BaseModel):
     query: str = Field(..., min_length=1)
     document_id: str = Field(..., min_length=1)
+    entry_id: str | None = Field(
+        default=None,
+        description=(
+            "Saved research-session entry (from SearchResponse.entry_id). "
+            "When given with an X-Client-Id header, the summary is also "
+            "stored in that entry so the session reopens with it."
+        ),
+    )
 
 
 class SearchRequest(BaseModel):
@@ -25,6 +33,14 @@ class SearchRequest(BaseModel):
             "summarization (summaries can be fetched per document via "
             "POST /api/search/summary/). Defaults to true so existing "
             "clients keep the previous full-response behaviour."
+        ),
+    )
+    session_id: str | None = Field(
+        default=None,
+        description=(
+            "Continue this saved research session (from a previous "
+            "SearchResponse.session_id) instead of starting a new one. "
+            "Requires the X-Client-Id header of the session's owner."
         ),
     )
 
@@ -213,3 +229,8 @@ class SearchResponse(BaseModel):
     total_tables: int
     relevant_tables: list[RelevantTable]
     summary: SearchSummary | None = None
+    # Set when the search was saved to the caller's Recents (X-Client-Id sent).
+    session_id: str | None = None
+    entry_id: str | None = None
+    # Questions now in the session, including this one.
+    entry_count: int | None = None

@@ -7,6 +7,18 @@
     <title>frontend</title>
   </head>
   <body>
+    <script>
+      // Apply the saved (or system) theme before the app loads, so dark
+      // mode does not flash light. Same rule as src/services/theme.js.
+      (function () {
+        var theme = null
+        try { theme = localStorage.getItem('topicdoc-theme') } catch (e) {}
+        if (theme !== 'dark' && theme !== 'light') {
+          theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        }
+        if (theme === 'dark') document.body.classList.add('dark')
+      })()
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

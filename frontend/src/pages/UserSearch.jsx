@@ -1,14 +1,59 @@
-import { useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import {
   Search,
   ChevronDown,
   ChevronUp,
   Loader2,
+  Sparkles,
+  ArrowUp,
+  ArrowDown,
+  ArrowDownUp,
+  Table2,
+  Layers,
+  Plus,
+  Check,
 } from 'lucide-react'
+import { getQueryTerms } from '../utils/highlight'
+import { useNavigate, useOutletContext } from 'react-router-dom'
 import { getDocumentSummary, searchKnowledgeBase } from '../services/searchService'
+import { getActivity } from '../services/activityService'
 import DocumentResultCard from '../components/DocumentResultCard'
 import ErrorBoundary from '../components/ErrorBoundary'
-import { getTableDetails } from '../services/tableDetailsService'
+
+const EXAMPLE_PROMPTS = [
+  'Machine learning in healthcare',
+  'Fake news detection benchmarks',
+  'Robustness of clinical ML models',
+  'COVID-19 case trends by state',
+]
+
+
+function AgentProgress({ steps }) {
+  return (
+    <ol className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs" aria-live="polite">
+      {steps.map((step, index) => (
+        <li key={step.label} className="flex items-center gap-2">
+          {index > 0 && <span aria-hidden="true" className="h-px w-5 bg-slate-300" />}
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${
+              step.state === 'done'
+                ? 'bg-emerald-50 text-emerald-700'
+                : step.state === 'active'
+                  ? 'bg-indigo-50 text-indigo-700'
+                  : 'bg-slate-100 text-slate-400'
+            }`}
+          >
+            {step.state === 'done' && <Check size={12} />}
+            {step.state === 'active' && <Loader2 size={12} className="animate-spin" />}
+            {step.state === 'pending' && <span className="h-1.5 w-1.5 rounded-full bg-slate-300" />}
+            <span className={step.state === 'active' ? 'text-shimmer' : undefined}>{step.label}</span>
+          </span>
+        </li>
+      ))}
+    </ol>
+  )
+}
 
 
 function renderInlineEmphasis(text) {
@@ -603,67 +648,305 @@ function TablePreview({ table, compact = false }) {
   )
 }
 
-export default function UserSearch() {
-  const [query, setQuery] = useState('')
+// Questions allowed in one chat. Keep in step with MAX_ENTRIES_PER_SESSION
+// in backend/database/research_session_repository.py (the server enforces it).
+const MAX_QUESTIONS_PER_CHAT = 10
 
-  const [results, setResults] = useState([])
-  const [, setTotalResults] = useState(0)
+let turnCounter = 0
+
+// One question in the chat thread and the answer to it.
+// status: loading | done | stopped | error
+function makeTurn(fields) {
+  turnCounter += 1
+  return {
+    key: `turn-${turnCounter}`,
+    entryId: null,
+    query: '',
+    results: [],
+    relevantTables: [],
+    summaryPending: {},
+    status: 'done',
+    error: '',
+    ...fields,
+  }
+}
+
+function ResultsSkeleton({ label, steps }) {
+  return (
+    <div className="space-y-4" aria-busy="true" aria-label={label}>
+      <AgentProgress steps={steps} />
+      {[0, 1, 2].map((index) => (
+        <div
+          key={index}
+          className="bg-white border border-slate-200 rounded-2xl shadow-sm p-5 animate-pulse"
+        >
+          <div className="flex items-start gap-4">
+            <div className="h-10 w-10 rounded-xl bg-slate-200 shrink-0" />
+            <div className="flex-1 space-y-3">
+              <div className="h-4 rounded bg-slate-200 w-2/3" />
+              <div className="h-3 rounded bg-slate-200 w-1/3" />
+              <div className="h-3 rounded bg-slate-100 w-full" />
+              <div className="h-3 rounded bg-slate-100 w-5/6" />
+            </div>
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+// One question and its results. Filter and sort are per question, so
+// changing them on an earlier answer leaves the others alone.
+function SearchTurn({ turn }) {
+  const { query, results, relevantTables, summaryPending, status, error } = turn
+  const [sourceFilter, setSourceFilter] = useState('all')
+  const [sortBy, setSortBy] = useState('relevance')
+
+  const queryTerms = useMemo(() => getQueryTerms(query), [query])
+
+  const sourceCounts = useMemo(() => {
+    const counts = new Map()
+    results.forEach((paper) => {
+      if (paper.source_name) counts.set(paper.source_name, (counts.get(paper.source_name) || 0) + 1)
+    })
+    return [...counts.entries()]
+  }, [results])
+
+  const rankedResults = useMemo(() => {
+    const maxScore = Math.max(0, ...results.map((paper) => Number(paper.document_relevance_score) || 0))
+    return results.map((paper, index) => ({
+      paper,
+      rank: index + 1,
+      relevance: maxScore > 0 ? (Number(paper.document_relevance_score) || 0) / maxScore : undefined,
+      time: new Date(paper.published_date).getTime(),
+    }))
+  }, [results])
+
+  const visibleResults = useMemo(() => {
+    const filtered = sourceFilter === 'all'
+      ? rankedResults
+      : rankedResults.filter((item) => item.paper.source_name === sourceFilter)
+    if (sortBy === 'relevance') return filtered
+    const direction = sortBy === 'newest' ? -1 : 1
+    return [...filtered].sort((a, b) => {
+      const aMissing = Number.isNaN(a.time)
+      const bMissing = Number.isNaN(b.time)
+      if (aMissing || bMissing) return aMissing - bMissing
+      return (a.time - b.time) * direction
+    })
+  }, [rankedResults, sourceFilter, sortBy])
+
+  const pendingSummaryCount = Object.keys(summaryPending).length
+  const summarizedCount = results.length - pendingSummaryCount
   const hasResults = results.length > 0
 
-  const [relevantTables, setRelevantTables] = useState([])
+  return (
+    <article data-turn={turn.key} className="scroll-mt-6 space-y-6">
+      <div className="flex justify-end">
+        <div className="max-w-[85%] rounded-2xl rounded-br-md bg-indigo-600 px-4 py-2.5 text-[15px] leading-6 text-white shadow-sm">
+          {query}
+        </div>
+      </div>
 
+      {status === 'loading' && (
+        <ResultsSkeleton
+          label="Searching documents"
+          steps={[
+            { label: 'Searching & ranking library', state: 'active' },
+            { label: 'Summarizing papers', state: 'pending' },
+          ]}
+        />
+      )}
+
+      {status === 'stopped' && (
+        <div className="flex items-center gap-2 text-sm text-slate-500">
+          <span className="h-2 w-2 rounded-[2px] bg-slate-400" aria-hidden="true" />
+          Search stopped. Edit your question below or run it again.
+        </div>
+      )}
+
+      {status === 'error' && (
+        <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-600">
+          {error}
+        </div>
+      )}
+
+      {status === 'done' && hasResults && (
+        <ErrorBoundary>
+          <section className="space-y-4">
+            <AgentProgress
+              steps={[
+                { label: `Found ${results.length} document${results.length !== 1 ? 's' : ''}`, state: 'done' },
+                pendingSummaryCount > 0
+                  ? { label: `Summarizing ${summarizedCount}/${results.length}`, state: 'active' }
+                  : { label: 'Summaries complete', state: 'done' },
+              ]}
+            />
+
+            <div className="border-b border-slate-200 pb-3">
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div className="min-w-0">
+                  <h2 className="text-lg font-semibold text-slate-900">Matching Documents</h2>
+                  <p className="mt-0.5 truncate text-xs text-slate-500">
+                    {sortBy === 'relevance' ? 'Ranked by relevance to' : 'Sorted by publication date for'}{' '}
+                    <span className="font-medium text-slate-700">“{query}”</span>
+                  </p>
+                </div>
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-500">
+                  <ArrowDownUp size={13} />
+                  <select
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value)}
+                    className="rounded-lg border border-slate-200 bg-white py-1.5 pl-2 pr-7 text-xs font-medium text-slate-700 outline-none transition focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                  >
+                    <option value="relevance">Most relevant</option>
+                    <option value="newest">Newest first</option>
+                    <option value="oldest">Oldest first</option>
+                  </select>
+                </label>
+              </div>
+
+              {sourceCounts.length > 1 && (
+                <div className="mt-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by source">
+                  {[['all', results.length], ...sourceCounts].map(([source, count]) => {
+                    const active = sourceFilter === source
+                    return (
+                      <button
+                        key={source}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setSourceFilter(source)}
+                        className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+                          active
+                            ? 'border-indigo-600 bg-indigo-600 text-white shadow-sm'
+                            : 'border-slate-200 bg-white text-slate-600 hover:border-indigo-200 hover:text-indigo-700'
+                        }`}
+                      >
+                        {source === 'all' ? 'All sources' : source}
+                        <span className={`ml-1.5 tabular-nums ${active ? 'text-indigo-200' : 'text-slate-400'}`}>{count}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-4">
+              {visibleResults.map(({ paper, rank, relevance }, index) => (
+                <div
+                  key={paper.document_id}
+                  className="animate-result-enter"
+                  style={{ animationDelay: `${Math.min(index, 8) * 60}ms` }}
+                >
+                  <DocumentResultCard
+                    paper={paper}
+                    tables={relevantTables}
+                    summaryLoading={Boolean(summaryPending[paper.document_id])}
+                    rank={rank}
+                    relevance={relevance}
+                    terms={queryTerms}
+                  />
+                </div>
+              ))}
+            </div>
+          </section>
+        </ErrorBoundary>
+      )}
+
+      {status === 'done' && !hasResults && (
+        <div className="rounded-2xl border border-dashed border-slate-200 bg-white p-10 text-center">
+          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-slate-100 text-slate-400">
+            <Search size={20} />
+          </div>
+          <p className="text-sm font-medium text-slate-700">No matching documents found</p>
+          <p className="mt-1 text-xs text-slate-500">Try broader terms or a synonym in a follow-up question below.</p>
+        </div>
+      )}
+    </article>
+  )
+}
+
+export default function UserSearch({ sessionId = null, instanceKey = null }) {
+  const [query, setQuery] = useState('')
+
+  // The chat thread: one turn per question, oldest first.
+  const [turns, setTurns] = useState([])
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  const [hasSearched, setHasSearched] = useState(false)
+  // Set when the server says this chat already holds the maximum questions.
+  const [chatFull, setChatFull] = useState(false)
+  const [scrollTarget, setScrollTarget] = useState(null)
 
-  const [expandedPapers, setExpandedPapers] = useState({})
-  const [expandedTables, setExpandedTables] = useState({})
-  const [tableDetails, setTableDetails] = useState({})
-  const [tableDetailsLoading, setTableDetailsLoading] = useState({})
-  const [tableDetailsErrors, setTableDetailsErrors] = useState({})
-  const [expandedPassages, setExpandedPassages] = useState({})
-  const [summaryPending, setSummaryPending] = useState({})
   const searchRunRef = useRef(0)
+  const aliveRef = useRef(true)
+  const formRef = useRef(null)
+  const inputRef = useRef(null)
+  const scrollRef = useRef(null)
+  const contentRef = useRef(null)
+  // Shows the jump-to-bottom button when the reader is far from the end.
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false)
 
-  const fetchSummariesProgressively = async (searchQuery, docs, runId) => {
-    const pendingDocs = docs.filter((doc) => doc?.document_id && !doc.summary)
+  // Saved sessions (Recents). A session id in the URL means "open it";
+  // activeSessionRef is the chat that follow-up questions are added to.
+  const navigate = useNavigate()
+  const { refreshRecents } = useOutletContext() || {}
+  const [openingSession, setOpeningSession] = useState(Boolean(sessionId))
+  const [openError, setOpenError] = useState('')
+  const activeSessionRef = useRef(null)
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
+
+  const updateTurn = (key, change) => {
+    setTurns((prev) => prev.map((turn) => (turn.key === key ? change(turn) : turn)))
+  }
+
+  // Fetch the summaries a turn is missing, three at a time, and store each
+  // one in the saved entry as well (entryId). Keeps going while later
+  // questions run; stops only when the page is left.
+  const fetchSummariesProgressively = async (turn) => {
+    const pendingDocs = turn.results.filter((doc) => doc?.document_id && !doc.summary)
     if (pendingDocs.length === 0) return
 
-    setSummaryPending(
-      Object.fromEntries(pendingDocs.map((doc) => [doc.document_id, true]))
-    )
+    updateTurn(turn.key, (current) => ({
+      ...current,
+      summaryPending: Object.fromEntries(pendingDocs.map((doc) => [doc.document_id, true])),
+    }))
 
     let nextIndex = 0
     const worker = async () => {
       while (nextIndex < pendingDocs.length) {
-        if (searchRunRef.current !== runId) return
+        if (!aliveRef.current) return
 
-        const doc = pendingDocs[nextIndex]
+        const docId = pendingDocs[nextIndex].document_id
         nextIndex += 1
-        const docId = doc.document_id
 
+        let summary = null
         try {
-          const summary = await getDocumentSummary(searchQuery, docId)
-
-          if (searchRunRef.current !== runId) return
-
-          setResults((prev) =>
-            prev.map((paper) =>
-              paper.document_id === docId ? { ...paper, summary } : paper
-            )
-          )
+          summary = await getDocumentSummary(turn.query, docId, turn.entryId)
         } catch {
           // Leave the summary empty (card shows its fallback once the
           // skeleton clears); retrieval results are unaffected.
         }
 
-        if (searchRunRef.current === runId) {
-          setSummaryPending((prev) => {
-            const next = { ...prev }
-            delete next[docId]
-            return next
-          })
-        }
+        if (!aliveRef.current) return
+
+        updateTurn(turn.key, (current) => {
+          const nextPending = { ...current.summaryPending }
+          delete nextPending[docId]
+          return {
+            ...current,
+            summaryPending: nextPending,
+            results: summary
+              ? current.results.map((paper) =>
+                  paper.document_id === docId ? { ...paper, summary } : paper
+                )
+              : current.results,
+          }
+        })
       }
     }
 
@@ -672,54 +955,113 @@ export default function UserSearch() {
     )
   }
 
+  // Open a saved session (mount with a session id in the URL). Every
+  // question is shown exactly as saved; summaries that never finished are
+  // fetched now (newest question first) and saved into the session too.
+  useEffect(() => {
+    if (!sessionId) return undefined
+    let cancelled = false
+
+    getActivity(sessionId)
+      .then(async (session) => {
+        if (cancelled) return
+        const loaded = (session.entries || []).map((entry) => {
+          const snapshot = entry.result_snapshot || {}
+          return makeTurn({
+            entryId: entry.id,
+            query: entry.query,
+            results: Array.isArray(snapshot.results) ? snapshot.results : [],
+            relevantTables: snapshot.relevant_tables || [],
+          })
+        })
+        activeSessionRef.current = session.id
+        setTurns(loaded)
+        setChatFull(loaded.length >= MAX_QUESTIONS_PER_CHAT)
+        if (loaded.length) setScrollTarget({ key: loaded[loaded.length - 1].key, smooth: false })
+        setOpeningSession(false)
+
+        for (const turn of [...loaded].reverse()) {
+          if (cancelled || !aliveRef.current) return
+          await fetchSummariesProgressively(turn)
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return
+        setOpenError(err.message || 'Could not open this research session.')
+        setOpeningSession(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+    // Runs once per mounted session: SearchWorkspace remounts this page for
+    // every different session, so later renders must not reload it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId])
+
+  const questionsUsed = turns.filter((turn) => turn.status !== 'error').length
+  const atLimit = chatFull || questionsUsed >= MAX_QUESTIONS_PER_CHAT
+
   const handleSearch = async (e) => {
     e.preventDefault()
 
-    if (!query.trim()) return
-
     const searchQueryText = query.trim()
+    if (!searchQueryText || loading || atLimit) return
+
     const runId = searchRunRef.current + 1
     searchRunRef.current = runId
 
+    const turn = makeTurn({ query: searchQueryText, status: 'loading' })
+    setTurns((prev) => [...prev, turn])
+    setScrollTarget({ key: turn.key, smooth: true })
+    setQuery('')
     setLoading(true)
-    setError('')
-    setHasSearched(false)
-
-    setResults([])
-    setTotalResults(0)
-
-    setRelevantTables([])
-
-    setExpandedPapers({})
-    setExpandedTables({})
-    setTableDetails({})
-    setTableDetailsLoading({})
-    setTableDetailsErrors({})
-    setExpandedPassages({})
-    setSummaryPending({})
 
     try {
       // Fast first paint: retrieval results render promptly while
       // per-document summaries are fetched progressively afterwards.
       const data = await searchKnowledgeBase(searchQueryText, {
         includeSummaries: false,
+        sessionId: activeSessionRef.current,
       })
+
+      // The backend saved the question (even if Stop was pressed meanwhile).
+      // A new chat moves to its URL without remounting (see SearchWorkspace).
+      if (aliveRef.current && data.session_id) {
+        if (data.session_id !== activeSessionRef.current) {
+          activeSessionRef.current = data.session_id
+          navigate(`/research/${data.session_id}`, {
+            replace: true,
+            state: { searchInstanceKey: instanceKey },
+          })
+        }
+        refreshRecents?.()
+      }
 
       if (searchRunRef.current !== runId) return
 
-      const initialResults = data.results || []
+      const answered = {
+        ...turn,
+        status: 'done',
+        entryId: data.entry_id || null,
+        results: data.results || [],
+        relevantTables: data.relevant_tables || [],
+      }
+      updateTurn(turn.key, () => answered)
+      setLoading(false)
 
-      setResults(initialResults)
-      setTotalResults(data.total_results || 0)
-
-      setRelevantTables(data.relevant_tables || [])
-
-      setHasSearched(true)
-
-      void fetchSummariesProgressively(searchQueryText, initialResults, runId)
+      void fetchSummariesProgressively(answered).then(() => {
+        // A new chat's model-written title is ready by now; pick it up.
+        if (data.entry_count === 1 && aliveRef.current) refreshRecents?.()
+      })
     } catch (err) {
+      if (err.code === 'session_full') setChatFull(true)
       if (searchRunRef.current === runId) {
-        setError(err.message || 'Something went wrong.')
+        updateTurn(turn.key, (current) => ({
+          ...current,
+          status: 'error',
+          error: err.message || 'Something went wrong.',
+        }))
       }
     } finally {
       if (searchRunRef.current === runId) {
@@ -728,197 +1070,273 @@ export default function UserSearch() {
     }
   }
 
-  const togglePaper = (documentId) => {
-    setExpandedPapers((prev) => ({
-      ...prev,
-      [documentId]: !prev[documentId],
-    }))
+  // Example prompts reuse the existing submit path: the query is committed
+  // synchronously, then the form is submitted so handleSearch runs unchanged.
+  const runExamplePrompt = (prompt) => {
+    if (loading) return
+    flushSync(() => setQuery(prompt))
+    formRef.current?.requestSubmit()
   }
 
-  const loadTableDetails = async (tableId) => {
-    if (tableDetails[tableId] || tableDetailsLoading[tableId]) return
+  // Stop an in-flight search. Bumping the run id makes handleSearch ignore
+  // the response when it arrives; the question goes back into the input.
+  const stopSearch = () => {
+    searchRunRef.current += 1
+    setLoading(false)
+    const pending = turns.find((turn) => turn.status === 'loading')
+    setTurns((prev) =>
+      prev.map((turn) => (turn.status === 'loading' ? { ...turn, status: 'stopped' } : turn))
+    )
+    if (pending && !query.trim()) setQuery(pending.query)
+    requestAnimationFrame(() => inputRef.current?.focus())
+  }
 
-    setTableDetailsLoading((prev) => ({
-      ...prev,
-      [tableId]: true,
-    }))
-    setTableDetailsErrors((prev) => ({
-      ...prev,
-      [tableId]: '',
-    }))
-
-    try {
-      const details = await getTableDetails(tableId)
-      setTableDetails((prev) => ({
-        ...prev,
-        [tableId]: details,
-      }))
-    } catch (err) {
-      setTableDetailsErrors((prev) => ({
-        ...prev,
-        [tableId]: err.message || 'Unable to load table details.',
-      }))
-    } finally {
-      setTableDetailsLoading((prev) => ({
-        ...prev,
-        [tableId]: false,
-      }))
+  // "/" or Ctrl/Cmd+K focuses the query bar from anywhere on the page.
+  useEffect(() => {
+    function handleKeyDown(event) {
+      const target = event.target
+      const isTyping =
+        target instanceof HTMLElement &&
+        (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+      const isShortcut =
+        ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') ||
+        (event.key === '/' && !isTyping)
+      if (!isShortcut) return
+      event.preventDefault()
+      inputRef.current?.focus()
+      inputRef.current?.select()
     }
-  }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
 
-  const toggleTable = (tableId) => {
-    const willExpand = !expandedTables[tableId]
+  // Bring a newly asked question (or the latest one of an opened chat) to
+  // the top of the conversation area.
+  useEffect(() => {
+    if (!scrollTarget) return
+    const element = scrollRef.current?.querySelector(`[data-turn="${scrollTarget.key}"]`)
+    element?.scrollIntoView({ block: 'start', behavior: scrollTarget.smooth ? 'smooth' : 'auto' })
+  }, [scrollTarget])
 
-    setExpandedTables((prev) => ({
-      ...prev,
-      [tableId]: willExpand,
-    }))
+  const isCompact = turns.length > 0 || openingSession || Boolean(openError)
 
-    if (willExpand) {
-      loadTableDetails(tableId)
+  // Track the distance to the end of the conversation: on scroll, and when
+  // the content grows or shrinks (results, summaries or expanded cards).
+  useEffect(() => {
+    const scroller = scrollRef.current
+    const content = contentRef.current
+    if (!scroller || !content) return undefined
+
+    const update = () => {
+      const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+      setShowJumpToBottom(distance > 240)
     }
+
+    scroller.addEventListener('scroll', update, { passive: true })
+    const observer = new ResizeObserver(update)
+    observer.observe(content)
+    observer.observe(scroller)
+    return () => {
+      scroller.removeEventListener('scroll', update)
+      observer.disconnect()
+    }
+  }, [])
+
+  const jumpToBottom = () => {
+    const scroller = scrollRef.current
+    if (!scroller) return
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reduceMotion ? 'auto' : 'smooth' })
   }
 
-  const togglePassage = (passageKey) => {
-    setExpandedPassages((prev) => ({
-      ...prev,
-      [passageKey]: !prev[passageKey],
-    }))
-  }
-
-  return (
-    <div className="max-w-5xl mx-auto">
-      {/* Page heading */}
-      <div className="mb-8">
-        <h1 className="text-3xl font-bold tracking-tight text-slate-900">
-          Knowledge Base Search
-        </h1>
-        <p className="mt-2 text-slate-500">
-          Discover relevant information from your indexed research documents.
-        </p>
-      </div>
-
-      {/* Search form */}
-      <form onSubmit={handleSearch}>
-        <div className="flex items-center gap-3 bg-white border border-slate-200 rounded-2xl p-2 shadow-sm focus-within:ring-2 focus-within:ring-indigo-100 focus-within:border-indigo-400 transition">
-          <Search className="ml-3 text-slate-400 shrink-0" size={20} />
+  // Search composer: rendered in the scroll area on the landing view and
+  // docked below the scroll area (outside it) once a search has run.
+  const composer = atLimit && isCompact ? (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4">
+      <p className="text-sm text-amber-800">
+        This chat has reached its limit of {MAX_QUESTIONS_PER_CHAT} questions. Start a new chat to keep researching.
+      </p>
+      <button
+        type="button"
+        onClick={() => navigate('/')}
+        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700"
+      >
+        <Plus size={16} />
+        New chat
+      </button>
+    </div>
+  ) : (
+      <form
+        ref={formRef}
+        onSubmit={handleSearch}
+        className={isCompact ? '' : 'mx-auto w-full max-w-3xl'}
+      >
+        <div className="flex w-full min-w-0 items-center gap-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-[0_1px_2px_rgba(15,23,42,0.04),0_8px_24px_-12px_rgba(15,23,42,0.12)] transition focus-within:border-indigo-400 focus-within:shadow-[0_0_0_4px_rgba(99,102,241,0.12),0_12px_32px_-12px_rgba(79,70,229,0.25)]">
+          <Sparkles className="ml-3 shrink-0 text-indigo-500" size={20} aria-hidden="true" />
 
           <input
+            ref={inputRef}
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Ask a question about your research documents..."
-            className="flex-1 outline-none bg-transparent py-3 text-sm text-slate-700 placeholder:text-slate-400"
+            onKeyDown={(e) => { if (e.key === 'Escape') e.currentTarget.blur() }}
+            placeholder={isCompact ? 'Ask a follow-up research question...' : 'Ask a research question, topic or concept...'}
+            aria-label="Research query"
+            className="min-w-0 flex-1 bg-transparent py-3 text-[15px] text-slate-800 outline-none placeholder:text-slate-400"
           />
 
-          <button
-            type="submit"
-            disabled={loading || !query.trim()}
-            className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-5 py-3 rounded-xl text-sm font-medium flex items-center gap-2 transition"
-          >
-            {loading ? (
-              <Loader2 size={17} className="animate-spin" />
-            ) : (
-              <Search size={17} />
-            )}
-            Search
-          </button>
+          {!query && (
+            <kbd className="hidden shrink-0 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-sans text-[11px] font-medium text-slate-400 sm:inline">
+              Ctrl K
+            </kbd>
+          )}
+
+          {loading ? (
+            <button
+              type="button"
+              onClick={stopSearch}
+              aria-label="Stop searching"
+              title="Stop searching"
+              className="flex shrink-0 items-center gap-2.5 rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-500"
+            >
+              <span className="relative flex h-[18px] w-[18px] items-center justify-center" aria-hidden="true">
+                <span className="absolute inset-0 animate-spin rounded-full border-2 border-white/25 border-t-white" />
+                <span className="h-[7px] w-[7px] rounded-[2px] bg-white" />
+              </span>
+              <span className="hidden sm:inline">Stop</span>
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!query.trim()}
+              aria-label="Run research query"
+              className="flex shrink-0 items-center gap-2 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none"
+            >
+              <ArrowUp size={17} />
+              <span className="hidden sm:inline">Research</span>
+            </button>
+          )}
         </div>
+        {isCompact && (
+          <p className="mt-2 text-center text-[11px] text-slate-400">
+            Follow-up questions stay in this chat
+            {questionsUsed > 0 && (
+              <span className="tabular-nums"> · {questionsUsed} of {MAX_QUESTIONS_PER_CHAT} questions</span>
+            )}
+            . Answers come from your indexed research library.
+          </p>
+        )}
+
+        {!isCompact && (
+          <div className="mt-5 space-y-3">
+            {/* Example prompts */}
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <span className="mr-1 text-xs font-medium text-slate-400">Try</span>
+              {EXAMPLE_PROMPTS.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  disabled={loading}
+                  onClick={() => runExamplePrompt(prompt)}
+                  className="rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-600 transition hover:-translate-y-px hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </form>
+  )
 
-      {/* Search info */}
-      <div className="flex items-center justify-between mt-4 mb-8">
-        <p className="text-xs text-slate-400">
-          Semantic search across your locally indexed documents and tables
-        </p>
-
-        <span className="text-xs bg-indigo-50 text-indigo-700 px-3 py-1 rounded-full">
-          Knowledge Base
-        </span>
-      </div>
-
-      {/* Error */}
-      {error && (
-        <div className="mb-6 p-4 rounded-xl border border-red-200 bg-red-50 text-red-600 text-sm">
-          {error}
+  return (
+    <div className="flex h-full flex-col">
+      <div className="relative min-h-0 flex-1">
+      <div ref={scrollRef} className="h-full overflow-y-auto overscroll-contain px-4 sm:px-6 lg:px-8">
+      <div ref={contentRef} className={`mx-auto max-w-5xl ${isCompact ? "pt-6 pb-8" : "pb-12"}`}>
+      {/* Agent hero (landing view only) */}
+      {!isCompact && (
+        <div className="pt-14 pb-8 text-center sm:pt-20">
+          <h1 className="text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
+            What would you like to research?
+          </h1>
+          <p className="mx-auto mt-3 max-w-2xl text-[15px] leading-7 text-slate-500">
+            Discover literature, surface key passages and tables, and synthesize findings
+            across your indexed research library.
+          </p>
         </div>
       )}
 
-      {/* Loading skeleton while retrieval runs */}
-      {loading && (
-        <div className="space-y-4" aria-busy="true" aria-label="Searching documents">
-          <div className="flex items-center gap-2 text-slate-500">
-            <Loader2 size={18} className="animate-spin text-indigo-600" />
-            <p className="text-sm">Searching documents and tables...</p>
-          </div>
-          {[0, 1, 2].map((index) => (
-            <div
-              key={index}
-              className="bg-white border border-slate-200 rounded-2xl shadow-sm p-5 animate-pulse"
-            >
-              <div className="flex items-start gap-4">
-                <div className="h-10 w-10 rounded-xl bg-slate-200 shrink-0" />
-                <div className="flex-1 space-y-3">
-                  <div className="h-4 rounded bg-slate-200 w-2/3" />
-                  <div className="h-3 rounded bg-slate-200 w-1/3" />
-                  <div className="h-3 rounded bg-slate-100 w-full" />
-                  <div className="h-3 rounded bg-slate-100 w-5/6" />
-                </div>
-              </div>
+      {/* Conversation thread: every question and its results, oldest first */}
+      {isCompact && (
+        <div className="space-y-12">
+          {openingSession && (
+            <ResultsSkeleton
+              label="Opening saved research"
+              steps={[{ label: 'Opening saved research', state: 'active' }]}
+            />
+          )}
+
+          {openError && (
+            <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-600">
+              {openError}
+            </div>
+          )}
+
+          {turns.map((turn, index) => (
+            <div key={turn.key} className={index > 0 ? 'border-t border-slate-200 pt-10' : undefined}>
+              <SearchTurn turn={turn} />
             </div>
           ))}
         </div>
       )}
 
-      {!loading && hasSearched && (
-        <div className="space-y-10">
+      {!isCompact && composer}
 
-          {/* Document results - clean two-block expandable view */}
-          {hasResults && (
-            <ErrorBoundary>
-            <section className="space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-lg font-semibold text-slate-800">Matching Documents</h2>
-                <p className="text-xs text-slate-500">{results.length} document{results.length !== 1 ? 's' : ''}</p>
+      {/* Initial state: what the agent can do */}
+      {!isCompact && (
+        <div className="mx-auto mt-10 grid w-full max-w-3xl gap-3 sm:grid-cols-3">
+          {[
+            { Icon: Search, title: 'Discover', text: 'Find the most relevant papers and passages in your library.' },
+            { Icon: Table2, title: 'Extract', text: 'Surface data tables and key evidence from each document.' },
+            { Icon: Layers, title: 'Synthesize', text: 'Summarize findings per paper to build your literature review.' },
+          ].map(({ Icon, title, text }) => (
+            <div key={title} className="rounded-2xl border border-slate-200 bg-white/70 p-4">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                <Icon size={16} />
               </div>
-              <div className="space-y-4">
-                {results.map((paper) => (
-                  <DocumentResultCard
-                    key={paper.document_id}
-                    paper={paper}
-                    tables={relevantTables}
-                    summaryLoading={Boolean(summaryPending[paper.document_id])}
-                  />
-                ))}
-              </div>
-            </section>
-            </ErrorBoundary>
-          )}
-
-          {!hasResults && !loading && !error && (
-            <div className="bg-white border border-slate-200 border-dashed rounded-2xl p-10 text-center">
-              <p className="text-sm text-slate-500">No matching documents found.</p>
+              <p className="mt-3 text-sm font-semibold text-slate-800">{title}</p>
+              <p className="mt-1 text-xs leading-5 text-slate-500">{text}</p>
             </div>
-          )}
-
+          ))}
         </div>
       )}
+      </div>
+      </div>
+      {isCompact && (
+        <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-slate-50 to-slate-50/0" />
+      )}
+      {isCompact && (
+        <button
+          type="button"
+          onClick={jumpToBottom}
+          aria-label="Scroll to bottom"
+          title="Scroll to bottom"
+          tabIndex={showJumpToBottom ? 0 : -1}
+          aria-hidden={!showJumpToBottom}
+          className={`absolute bottom-4 left-1/2 z-10 flex h-10 w-10 -translate-x-1/2 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 shadow-[0_4px_16px_-4px_rgba(15,23,42,0.25)] transition duration-200 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 ${
+            showJumpToBottom ? 'translate-y-0 opacity-100' : 'pointer-events-none translate-y-2 opacity-0'
+          }`}
+        >
+          <ArrowDown size={18} />
+        </button>
+      )}
+      </div>
 
-      {/* Initial empty state */}
-      {!loading && !hasSearched && !error && (
-        <div className="mt-12 bg-white border border-slate-200 border-dashed rounded-2xl p-12 text-center">
-          <div className="h-14 w-14 bg-slate-100 rounded-2xl flex items-center justify-center mx-auto mb-4">
-            <Search size={24} className="text-slate-400" />
-          </div>
-
-          <h3 className="text-lg font-semibold text-slate-800">
-            Search your research knowledge base
-          </h3>
-
-          <p className="text-sm text-slate-500 mt-2 max-w-md mx-auto">
-            Enter a question, concept or research topic to find relevant passages
-            and tables from the documents stored in your knowledge base.
-          </p>
+      {/* Docked composer: sits below the scroll area, so results never show beneath it */}
+      {isCompact && (
+        <div className="shrink-0 bg-slate-50 px-4 pt-2 pb-3 sm:px-6 sm:pb-4 lg:px-8">
+          <div className="mx-auto max-w-5xl">{composer}</div>
         </div>
       )}
     </div>

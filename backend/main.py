@@ -13,6 +13,7 @@ from api.routes.processing import router as processing_router
 from api.routes.table_details import router as table_details_router
 from api.routes.research_gap import router as research_gap_router
 from api.routes.quick_tools import router as quick_tools_router
+from api.routes.activity import router as activity_router
 
 
 def _warm_up_search_stack():
@@ -111,6 +112,14 @@ app.include_router(
     table_details_router,
     prefix="/api/tables",
     tags=["Table Details"],
+)
+
+
+# Recents: saved research sessions for the sidebar
+app.include_router(
+    activity_router,
+    prefix="/api/activity",
+    tags=["Recent Activity"],
 )
 
 

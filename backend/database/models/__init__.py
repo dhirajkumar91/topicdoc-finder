@@ -3,6 +3,7 @@ from database.models.document_chunk import DocumentChunk
 from database.models.document_table import DocumentTable
 from database.models.document_page import DocumentPage
 from database.models.analysis_report import AnalysisReport
+from database.models.research_session import ResearchSession, ResearchSessionEntry
 
 __all__ = [
     "Document",
@@ -10,4 +11,6 @@ __all__ = [
     "DocumentTable",
     "DocumentPage",
     "AnalysisReport",
+    "ResearchSession",
+    "ResearchSessionEntry",
 ]

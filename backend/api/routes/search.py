@@ -3,8 +3,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
+from api.client_identity import optional_client_id
 from api.schemas.search import (
     DocumentSummaryRequest,
     SearchRequest,
@@ -15,7 +16,17 @@ from database.search_repository import (
     get_document_metadata,
     get_document_tables,
 )
+from database.research_session_repository import (
+    MAX_ENTRIES_PER_SESSION,
+    SessionFullError,
+    append_search_entry,
+    attach_document_summary,
+    count_entries,
+    create_search_session,
+    set_generated_title,
+)
 from search.document_search_service import search_research_papers
+from search.session_titles import fallback_title, generate_session_title
 from search.search_cache import (
     cache_document_summary,
     cache_search_result,
@@ -282,10 +293,13 @@ def _build_document_summary(query, document_id):
 
 
 @router.post("/summary/", response_model=SearchSummary, response_model_exclude_none=True)
-def document_summary_endpoint(request: DocumentSummaryRequest):
+def document_summary_endpoint(
+    request: DocumentSummaryRequest,
+    client_id: str | None = Depends(optional_client_id),
+):
     """Return the per-document summary for progressive search rendering."""
     try:
-        return _build_document_summary(
+        summary = _build_document_summary(
             query=request.query.strip(),
             document_id=request.document_id,
         )
@@ -297,9 +311,90 @@ def document_summary_endpoint(request: DocumentSummaryRequest):
             detail="An error occurred while summarizing the document.",
         ) from exc
 
+    if client_id and request.entry_id:
+        try:
+            attach_document_summary(client_id, request.entry_id, request.document_id, summary)
+        except Exception as exc:  # noqa: BLE001 - saving must not fail the summary
+            print(f"[RECENTS] Could not save summary: {type(exc).__name__}: {exc}")
+
+    return summary
+
+
+def _store_generated_title(session_id, query, paper_titles):
+    """Background task: replace the fallback title with a model-written one."""
+    try:
+        title = generate_session_title(query, paper_titles)
+        if title:
+            set_generated_title(session_id, title)
+    except Exception as exc:  # noqa: BLE001 - background best-effort
+        print(f"[RECENTS] Title generation failed: {type(exc).__name__}: {exc}")
+
+
+SESSION_FULL_DETAIL = (
+    f"This chat has reached its limit of {MAX_ENTRIES_PER_SESSION} questions. "
+    "Start a new chat to keep researching."
+)
+
 
 @router.post("/", response_model=SearchResponse, response_model_exclude_none=True)
-def search_endpoint(request: SearchRequest):
+def search_endpoint(
+    request: SearchRequest,
+    background_tasks: BackgroundTasks,
+    client_id: str | None = Depends(optional_client_id),
+):
+    continue_session = bool(client_id and request.session_id)
+
+    # Refuse a full chat before running the (expensive) search.
+    if continue_session:
+        try:
+            existing = count_entries(client_id, request.session_id)
+        except Exception as exc:  # noqa: BLE001 - checked again when saving
+            print(f"[RECENTS] Could not count session entries: {type(exc).__name__}: {exc}")
+            existing = None
+        if existing is not None and existing >= MAX_ENTRIES_PER_SESSION:
+            raise HTTPException(status_code=409, detail=SESSION_FULL_DETAIL)
+
+    payload = _run_search(request)
+
+    if not client_id:
+        return payload
+
+    # Save to the caller's Recents. The cached payload is shared between
+    # requests, so ids go on a copy. Saving never fails the search itself,
+    # except that a full chat is reported (the limit is a product rule).
+    query = payload.get("query") or request.query.strip()
+    try:
+        if continue_session:
+            appended = append_search_entry(client_id, request.session_id, query, payload)
+            if appended is not None:
+                entry_id, entry_count = appended
+                return {
+                    **payload,
+                    "session_id": request.session_id,
+                    "entry_id": entry_id,
+                    "entry_count": entry_count,
+                }
+            # The session was deleted meanwhile: start a new one instead.
+
+        session_id, entry_id = create_search_session(
+            owner_id=client_id,
+            query=query,
+            snapshot=payload,
+            title=fallback_title(query),
+        )
+    except SessionFullError as exc:
+        raise HTTPException(status_code=409, detail=SESSION_FULL_DETAIL) from exc
+    except Exception as exc:  # noqa: BLE001
+        print(f"[RECENTS] Could not save search: {type(exc).__name__}: {exc}")
+        return payload
+
+    paper_titles = [paper.get("title") for paper in payload.get("results", [])]
+    background_tasks.add_task(_store_generated_title, session_id, query, paper_titles)
+
+    return {**payload, "session_id": session_id, "entry_id": entry_id, "entry_count": 1}
+
+
+def _run_search(request: SearchRequest):
     try:
         cached_payload = get_cached_search_result(
             request.query,
