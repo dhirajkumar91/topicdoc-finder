@@ -4,7 +4,6 @@ import {
   BookOpen,
   Search,
   Files,
-  LayoutDashboard,
   Settings,
   Menu,
   PanelLeftClose,
@@ -16,9 +15,8 @@ import useResizableSidebar, { useIsDesktop } from '../hooks/useResizableSidebar'
 const SIDEBAR_WIDTH_KEY = 'topicdoc-admin-sidebar-width'
 const LAST_EXPANDED_WIDTH_KEY = 'topicdoc-admin-sidebar-last-expanded-width'
 const navigationItems = [
-  { to: '/admin', label: 'Dashboard', icon: LayoutDashboard, end: true },
-  { to: '/admin/discovery', label: 'Research Discovery', icon: Search },
   { to: '/admin/documents', label: 'Documents', icon: Files },
+  { to: '/admin/discovery', label: 'Research Discovery', icon: Search },
 ]
 
 export default function AdminLayout() {
@@ -55,7 +53,7 @@ export default function AdminLayout() {
     }`
 
   return (
-    <div className="flex h-screen h-dvh overflow-hidden bg-slate-50 text-slate-800">
+    <div className="relative flex h-screen h-dvh overflow-hidden bg-slate-50 text-slate-800">
       {isMobileOpen && (
         <button
           type="button"
@@ -218,7 +216,7 @@ export default function AdminLayout() {
           </div>
         </header>
 
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
+        <main className="relative min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
           <Outlet />
         </main>
       </div>

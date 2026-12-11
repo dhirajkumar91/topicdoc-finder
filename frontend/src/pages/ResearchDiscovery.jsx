@@ -27,18 +27,8 @@ import {
   downloadSelectedPapers,
   uploadManualPdf,
 } from "../services/discoveryService";
+import { SOURCES, SOURCE_LABELS, doiHref, doiText, sourceLabel } from "../utils/papers";
 
-// The academic sources registered in the backend (metadata/sources/registry.py).
-// Keys match the `sources` values the API returns for each paper.
-const SOURCES = [
-  { key: "openalex", label: "OpenAlex" },
-  { key: "crossref", label: "Crossref" },
-  { key: "arxiv", label: "arXiv" },
-  { key: "pubmed", label: "PubMed" },
-  { key: "semantic_scholar", label: "Semantic Scholar" },
-  { key: "core", label: "CORE" },
-];
-const SOURCE_LABELS = Object.fromEntries(SOURCES.map((s) => [s.key, s.label]));
 const PER_SOURCE_OPTIONS = [3, 5, 10, 15, 20, 25];
 const MIN_QUERY_LENGTH = 3; // Matches the API's validation.
 const SUGGESTIONS = [
@@ -47,10 +37,6 @@ const SUGGESTIONS = [
   "Graph neural networks for drug discovery",
   "Speech recognition for low-resource languages",
 ];
-
-const sourceLabel = (key) =>
-  SOURCE_LABELS[String(key).toLowerCase()] ||
-  String(key).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 
 function describeSourceError(message) {
   const text = String(message || "");
@@ -74,10 +60,6 @@ function formatDate(value) {
   });
 }
 
-function doiHref(doi) {
-  const value = String(doi).trim();
-  return /^https?:\/\//i.test(value) ? value : `https://doi.org/${value.replace(/^doi:\s*/i, "")}`;
-}
 
 const hasDirectPdf = (paper) => Boolean(paper?.pdf_url && String(paper.pdf_url).trim());
 
@@ -860,7 +842,7 @@ function PaperCard({
                 title="Open DOI"
               >
                 <Link2 size={13} className="shrink-0 text-slate-400" />
-                <span className="truncate font-mono text-[11px]">{String(paper.doi).replace(/^https?:\/\/(dx\.)?doi\.org\//i, "")}</span>
+                <span className="truncate font-mono text-[11px]">{doiText(paper.doi)}</span>
               </a>
             )}
           </div>

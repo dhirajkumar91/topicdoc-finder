@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { deleteActivity, listActivity, updateActivity } from '../services/activityService'
 import ThemeToggle from '../components/ThemeToggle'
+import ConfirmDialog from '../components/ConfirmDialog'
 import useResizableSidebar, { useIsDesktop } from '../hooks/useResizableSidebar'
 import {
   BookOpen,
@@ -152,15 +153,45 @@ export default function UserLayout() {
     }
   }
 
-  async function deleteRecent(item) {
+  // Deletions ask first in an in-app dialog: { kind: 'recent' | 'project', item }.
+  const [pendingDelete, setPendingDelete] = useState(null)
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
+
+  function askToDelete(kind, item) {
     setRecentMenu(null)
-    if (!window.confirm(`Delete "${item.title}"? This removes it from your recents.`)) return
+    setProjectMenu(null)
+    setDeleteError('')
+    setPendingDelete({ kind, item })
+  }
+
+  const cancelDelete = useCallback(() => {
+    setPendingDelete(null)
+    setDeleteError('')
+  }, [])
+
+  async function confirmDelete() {
+    if (!pendingDelete) return
+    const { kind, item } = pendingDelete
+
+    if (kind === 'project') {
+      setProjects((items) => items.filter((entry) => entry.id !== item.id))
+      if (location.pathname === `/projects/${item.id}`) navigate('/')
+      setPendingDelete(null)
+      return
+    }
+
+    setDeleteBusy(true)
+    setDeleteError('')
     try {
       await deleteActivity(item.id)
       setRecents((items) => items.filter((entry) => entry.id !== item.id))
       if (location.pathname === `/research/${item.id}`) navigate('/')
+      setPendingDelete(null)
     } catch {
-      window.alert('Could not delete this session. Please try again.')
+      setDeleteError('Could not delete this chat. Please try again.')
+    } finally {
+      setDeleteBusy(false)
     }
   }
 
@@ -217,15 +248,9 @@ export default function UserLayout() {
     setProjectDialog(undefined)
   }
 
-  function deleteProject(project) {
-    if (!window.confirm(`Delete the project "${project.name}"? This cannot be undone.`)) return
-    setProjects((items) => items.filter((item) => item.id !== project.id))
-    setProjectMenu(null)
-    if (location.pathname === `/projects/${project.id}`) navigate('/')
-  }
 
   return (
-    <div className="flex h-screen h-dvh overflow-hidden bg-slate-50 text-slate-800">
+    <div className="relative flex h-screen h-dvh overflow-hidden bg-slate-50 text-slate-800">
       {isMobileOpen && (
         <button
           type="button"
@@ -368,7 +393,7 @@ export default function UserLayout() {
                   <button type="button" title="Project options" aria-label={`Options for ${project.name}`} aria-expanded={projectMenu === project.id} onClick={() => setProjectMenu((current) => current === project.id ? null : project.id)} className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"><MoreHorizontal size={15} /></button>
                   {projectMenu === project.id && <div className="absolute right-0 top-full z-30 mt-1 w-36 rounded-xl border border-slate-200 bg-white p-1 shadow-xl">
                     <button type="button" onClick={() => openProjectDialog(project)} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50"><Pencil size={14} /> Rename</button>
-                    <button type="button" onClick={() => deleteProject(project)} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-600 hover:bg-red-50"><Trash2 size={14} /> Delete</button>
+                    <button type="button" onClick={() => askToDelete('project', project)} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-600 hover:bg-red-50"><Trash2 size={14} /> Delete</button>
                   </div>}
                 </div>
               </div>)}
@@ -448,7 +473,7 @@ export default function UserLayout() {
                                 <button type="button" onClick={() => startRename(item)} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50">
                                   <Pencil size={14} /> Rename
                                 </button>
-                                <button type="button" onClick={() => deleteRecent(item)} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-600 hover:bg-red-50">
+                                <button type="button" onClick={() => askToDelete('recent', item)} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-600 hover:bg-red-50">
                                   <Trash2 size={14} /> Delete
                                 </button>
                               </div>
@@ -542,11 +567,25 @@ export default function UserLayout() {
         </header>
 
         {/* The search workspace manages its own scroll area and docked composer. */}
-        <main className={`min-h-0 min-w-0 flex-1 ${isSearchPage ? 'overflow-hidden' : 'overflow-y-auto overscroll-contain'} ${isProjectPage || isSearchPage ? 'p-0' : 'p-4 sm:p-6 lg:p-8'}`}>
+        <main className={`relative min-h-0 min-w-0 flex-1 ${isSearchPage ? 'overflow-hidden' : 'overflow-y-auto overscroll-contain'} ${isProjectPage || isSearchPage ? 'p-0' : 'p-4 sm:p-6 lg:p-8'}`}>
           <Outlet context={{ projects, setProjects, refreshRecents: loadRecents }} />
         </main>
       </div>
       {projectDialog !== undefined && <ProjectDialog project={projectDialog} name={projectName} description={projectDescription} setName={setProjectName} setDescription={setProjectDescription} onClose={() => setProjectDialog(undefined)} onSubmit={saveProject} />}
+      {pendingDelete && (
+        <ConfirmDialog
+          title={pendingDelete.kind === 'project' ? 'Delete project?' : 'Delete chat?'}
+          message={
+            pendingDelete.kind === 'project'
+              ? <>The project <span className="font-medium text-slate-700">“{pendingDelete.item.name}”</span> will be permanently deleted. This can’t be undone.</>
+              : <><span className="font-medium text-slate-700">“{pendingDelete.item.title}”</span> will be permanently deleted from your recents. This can’t be undone.</>
+          }
+          busy={deleteBusy}
+          error={deleteError}
+          onConfirm={confirmDelete}
+          onCancel={cancelDelete}
+        />
+      )}
     </div>
   )
 }

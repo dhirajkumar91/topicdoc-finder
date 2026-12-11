@@ -14,6 +14,25 @@ from database.document_repository import (
 )
 
 from document_processor import process_document
+from embeddings.embedding_service import embedding_unavailable_reason
+
+
+def pause_if_embeddings_unavailable():
+    """
+    Stop a batch before its next document when every embedding key is out of
+    quota: processing it would extract the PDF and then fail. The remaining
+    documents stay pending. Returns True when the batch should stop.
+    """
+
+    reason = embedding_unavailable_reason()
+
+    if reason is None:
+        return False
+
+    processing_state["current_stage"] = "Paused"
+    processing_state["current_details"] = reason
+    print(reason)
+    return True
 
 
 router = APIRouter()
@@ -222,7 +241,13 @@ def process_batch_documents(documents):
     try:
         processing_state["total"] = len(documents)
 
+        paused = False
+
         for index, document in enumerate(documents, start=1):
+
+            if pause_if_embeddings_unavailable():
+                paused = True
+                break
 
             document_id = document["document_id"]
             file_path = document["file_path"]
@@ -275,9 +300,10 @@ def process_batch_documents(documents):
                         2,
                     )
 
-        processing_state["current_details"] = (
-            "All selected documents have been processed"
-        )
+        if not paused:
+            processing_state["current_details"] = (
+                "All selected documents have been processed"
+            )
 
     finally:
         finish_processing()
@@ -292,9 +318,14 @@ def process_all_pending_documents(total_documents):
     """
 
     batch_size = 5
+    paused = False
 
     try:
-        while processing_state["processed"] < total_documents:
+        while not paused and processing_state["processed"] < total_documents:
+
+            if pause_if_embeddings_unavailable():
+                paused = True
+                break
 
             # Fetch the next group of pending documents.
             documents = get_pending_documents(limit=batch_size)
@@ -308,6 +339,10 @@ def process_all_pending_documents(total_documents):
             )
 
             for document in documents:
+
+                if pause_if_embeddings_unavailable():
+                    paused = True
+                    break
 
                 document_id = document["document_id"]
                 file_path = document["file_path"]
@@ -362,9 +397,10 @@ def process_all_pending_documents(total_documents):
                         2,
                     )
 
-        processing_state["current_details"] = (
-            "Full reprocessing finished"
-        )
+        if not paused:
+            processing_state["current_details"] = (
+                "Full reprocessing finished"
+            )
 
     finally:
         finish_processing()

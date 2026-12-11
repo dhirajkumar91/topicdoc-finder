@@ -25,7 +25,6 @@ const EXAMPLE_PROMPTS = [
   'Machine learning in healthcare',
   'Fake news detection benchmarks',
   'Robustness of clinical ML models',
-  'COVID-19 case trends by state',
 ]
 
 

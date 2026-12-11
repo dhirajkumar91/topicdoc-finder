@@ -3,23 +3,31 @@ import time
 
 
 from embeddings.embedding_service import (
-    generate_document_embedding,
+    MAX_TEXTS_PER_REQUEST,
+    EmbeddingQuotaExhausted,
+    generate_document_embeddings,
+    plan_requests,
 )
 
 
 def generate_embeddings_in_batches(
     chunks,
-    batch_size=10,
-    max_retries=3,
+    batch_size=MAX_TEXTS_PER_REQUEST,
+    max_retries=2,
     retry_delay=2,
     progress_callback=None,
 ):
     """
     Generate embeddings for multiple document chunks.
 
-    Each successful result retains its original chunk metadata.
+    Chunks are sent in as few requests as possible (up to `batch_size`
+    texts per request, within the per-request size limit); the embedding
+    service falls back across API keys on its own. A failed request is
+    retried with backoff. If every API key is out of quota, the remaining
+    chunks fail at once with that reason instead of retrying for minutes.
 
-    Failed chunks are recorded separately.
+    Each successful result retains its original chunk metadata, in the
+    original order. Failed chunks are recorded separately.
 
     Optional progress_callback receives:
         completed_chunks
@@ -48,9 +56,33 @@ def generate_embeddings_in_batches(
             "failures": failures,
         }
 
-    total_batches = (
-        total_chunks + batch_size - 1
-    ) // batch_size
+    # Empty chunks cannot be embedded: record them without a request.
+    embeddable = []
+
+    for position, chunk in enumerate(chunks):
+        if chunk.get("content") and str(chunk["content"]).strip():
+            embeddable.append(position)
+        else:
+            failures.append({
+                "chunk_index": chunk["chunk_index"],
+                "error": "Chunk text is empty.",
+            })
+            completed_chunks += 1
+
+    # Requests: grouped by the service's size limits, then by batch_size.
+    request_groups = []
+
+    for group in plan_requests([
+        f"{chunks[position].get('section_title') or ''} {chunks[position]['content']}"
+        for position in embeddable
+    ]):
+        positions = [embeddable[index] for index in group]
+
+        for start in range(0, len(positions), batch_size):
+            request_groups.append(positions[start:start + batch_size])
+
+    total_batches = len(request_groups)
+    vectors_by_position = {}
 
     def report_progress(current_batch):
         """
@@ -75,75 +107,86 @@ def generate_embeddings_in_batches(
 
     report_progress(0)
 
-    for batch_number, start in enumerate(
-        range(0, total_chunks, batch_size),
-        start=1,
-    ):
+    quota_error = None
 
-        batch = chunks[start:start + batch_size]
+    for batch_number, positions in enumerate(request_groups, start=1):
+
+        if quota_error is not None:
+            # Every key is out: fail the rest at once with the same reason.
+            for position in positions:
+                failures.append({
+                    "chunk_index": chunks[position]["chunk_index"],
+                    "error": str(quota_error),
+                })
+            completed_chunks += len(positions)
+            report_progress(batch_number)
+            continue
 
         print(
-            f"\nProcessing batch {batch_number}/{total_batches} "
-            f"({len(batch)} chunks)"
+            f"\nEmbedding request {batch_number}/{total_batches} "
+            f"({len(positions)} chunks)"
         )
 
-        for chunk in batch:
+        for attempt in range(max_retries + 1):
 
-            chunk_id = chunk["chunk_index"]
+            try:
+                vectors = generate_document_embeddings([
+                    (chunks[position]["content"], chunks[position].get("section_title"))
+                    for position in positions
+                ])
 
-            for attempt in range(max_retries + 1):
+                for position, vector in zip(positions, vectors):
+                    vectors_by_position[position] = vector
 
-                try:
+                print(f"  {len(positions)} embeddings generated")
+                break
 
-                    embedding = generate_document_embedding(
-                        text=chunk["content"],
-                        title=chunk["section_title"],
-                    )
+            except EmbeddingQuotaExhausted as error:
+                print(f"  {error}")
+                quota_error = error
 
-                    results.append({
-                        **chunk,
-                        "embedding": embedding,
+                for position in positions:
+                    failures.append({
+                        "chunk_index": chunks[position]["chunk_index"],
+                        "error": str(error),
                     })
+                break
 
+            except Exception as error:
+
+                if attempt < max_retries:
+                    delay = retry_delay * (2 ** attempt)
                     print(
-                        f"  Chunk {chunk_id}: embedding generated"
+                        f"  Request {batch_number} attempt {attempt + 1} "
+                        f"failed: {error}. Retrying in {delay} seconds..."
+                    )
+                    time.sleep(delay)
+
+                else:
+                    print(
+                        f"  Request {batch_number} failed after "
+                        f"{max_retries + 1} attempts: {error}"
                     )
 
-                    break
-
-                except Exception as error:
-
-                    if attempt < max_retries:
-
-                        delay = retry_delay * (2 ** attempt)
-
-                        print(
-                            f"  Chunk {chunk_id}: attempt "
-                            f"{attempt + 1} failed: {error}"
-                        )
-
-                        print(
-                            f"  Retrying in {delay} seconds..."
-                        )
-
-                        time.sleep(delay)
-
-                    else:
-
-                        print(
-                            f"  Chunk {chunk_id}: failed after "
-                            f"{max_retries + 1} attempts."
-                        )
-
+                    for position in positions:
                         failures.append({
-                            "chunk_index": chunk_id,
+                            "chunk_index": chunks[position]["chunk_index"],
                             "error": str(error),
                         })
 
-            # A chunk is counted after it succeeds or exhausts retries.
-            completed_chunks += 1
+        # A chunk is counted after it succeeds or exhausts retries.
+        completed_chunks += len(positions)
 
-            report_progress(batch_number)
+        report_progress(batch_number)
+
+    # Successful results, in the original chunk order.
+    for position in sorted(vectors_by_position):
+        results.append({
+            **chunks[position],
+            "embedding": vectors_by_position[position],
+        })
+
+    report_progress(total_batches)
 
     return {
         "results": results,
@@ -155,8 +198,8 @@ def generate_embeddings_in_batches(
 
 def generate_table_embeddings_in_batches(
     tables,
-    batch_size=10,
-    max_retries=3,
+    batch_size=MAX_TEXTS_PER_REQUEST,
+    max_retries=2,
     retry_delay=2,
     progress_callback=None,
 ):

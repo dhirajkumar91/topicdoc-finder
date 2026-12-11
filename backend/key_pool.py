@@ -41,6 +41,44 @@ def collect_keys(*names: str, env_names: Iterable[str] = ()) -> List[str]:
     return collected
 
 
+def env_keys(prefix: str, max_index: int = 30) -> List[str]:
+    """
+    Every key stored under a prefix, in order and de-duplicated:
+    PREFIX, PREFIX1..PREFIX<n>, PREFIX_1..PREFIX_<n> and the comma-separated
+    PREFIXS (e.g. GEMINI_API_KEY, GEMINI_API_KEY2, GEMINI_API_KEY_3,
+    GEMINI_API_KEYS). Adding a key to .env is all it takes to use it.
+    """
+    names = [prefix]
+    for index in range(1, max_index + 1):
+        names += [f"{prefix}{index}", f"{prefix}_{index}"]
+    names.append(f"{prefix}S")
+
+    collected: List[str] = []
+    seen = set()
+    for name in names:
+        for part in str(os.getenv(name) or "").split(","):
+            value = part.strip()
+            if value and value not in seen:
+                seen.add(value)
+                collected.append(value)
+    return collected
+
+
+def retry_after_seconds(error) -> Optional[float]:
+    """
+    The wait the provider asked for, if the error says so: Google's
+    "retryDelay': '46468s'" or a "retry in 12.5s" / "Retry-After: 30" hint.
+    """
+    import re
+    text = str(error or "")
+    match = (
+        re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", text)
+        or re.search(r"retry in (\d+(?:\.\d+)?)\s*s", text, re.IGNORECASE)
+        or re.search(r"retry-after['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)", text, re.IGNORECASE)
+    )
+    return float(match.group(1)) if match else None
+
+
 class KeyPool:
     def __init__(self, keys: Iterable[str], cooldown_seconds: float = 60.0):
         self._keys = [k for k in keys if k]
@@ -77,7 +115,24 @@ class KeyPool:
                 return min(self._keys, key=lambda k: self._cooled_until.get(k, 0.0))
             return None
 
-    def mark_failed(self, key: str, error: Exception = None):
+    def cooled_until(self, key: str) -> float:
+        """Monotonic time at which the key may be used again (0 = now)."""
+        with self._lock:
+            return self._cooled_until.get(key, 0.0)
+
+    def next_ready_in(self) -> float:
+        """Seconds until any key is usable (0 if one is ready now)."""
+        now = time.monotonic()
+        with self._lock:
+            if not self._keys:
+                return float("inf")
+            return max(0.0, min(self._cooled_until.get(k, 0.0) for k in self._keys) - now)
+
+    def mark_failed(self, key: str, error: Exception = None, cooldown: float = None):
+        if cooldown is not None:
+            with self._lock:
+                self._cooled_until[key] = time.monotonic() + max(0.0, cooldown)
+            return
         status = _status_code(error) if error is not None else None
         cooldown = self._cooldown_seconds
         # Permanent-ish auth errors: long cooldown.

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   getDocuments,
   startSingleProcessing,
@@ -6,29 +7,140 @@ import {
   getProcessingStatus,
 } from "../services/documentService";
 import {
-  FileText,
-  RefreshCw,
-  Search,
-  CheckCircle2,
+  ArrowUpRight,
+  CalendarDays,
+  ChevronLeft,
+  ChevronRight,
+  CircleAlert,
+  CircleCheck,
   Clock,
-  AlertCircle,
-  LoaderCircle,
+  Compass,
+  Cpu,
   Database,
-  X,
   ExternalLink,
-  Calendar,
+  FileText,
   HardDrive,
   Layers,
-  UserRound,
+  Link2,
+  LoaderCircle,
   Play,
+  RefreshCw,
   RotateCcw,
+  Search,
+  Users,
+  X,
 } from "lucide-react";
+import { doiHref, doiText, sourceLabel } from "../utils/papers";
+
+const PAGE_SIZES = [10, 25, 50, 100]; // 100 is the API's maximum.
+const DEFAULT_PAGE_SIZE = 25;
+const PAGE_SIZE_KEY = "topicdoc-documents-page-size";
+const SEARCH_DEBOUNCE_MS = 300;
+const BATCH_SIZES = [1, 2, 3, 5];
+
+function readPageSize() {
+  try {
+    const value = Number(window.localStorage.getItem(PAGE_SIZE_KEY));
+    return PAGE_SIZES.includes(value) ? value : DEFAULT_PAGE_SIZE;
+  } catch {
+    return DEFAULT_PAGE_SIZE;
+  }
+}
+
+// Identifies one page request, to tell whether the rows on screen are current.
+const queryKey = ({ page, pageSize, search, status }) =>
+  JSON.stringify([page, pageSize, search, status]);
+
+// One place for how each processing status looks.
+const STATUS_META = {
+  completed: {
+    label: "Indexed",
+    Icon: CircleCheck,
+    badge: "border-emerald-200 bg-emerald-50 text-emerald-700",
+    dot: "bg-emerald-500",
+  },
+  pending: {
+    label: "Pending",
+    Icon: Clock,
+    badge: "border-amber-200 bg-amber-50 text-amber-700",
+    dot: "bg-amber-400",
+  },
+  processing: {
+    label: "Processing",
+    Icon: LoaderCircle,
+    badge: "border-indigo-200 bg-indigo-50 text-indigo-700",
+    dot: "bg-indigo-500",
+  },
+  failed: {
+    label: "Failed",
+    Icon: CircleAlert,
+    badge: "border-red-200 bg-red-50 text-red-700",
+    dot: "bg-red-500",
+  },
+};
+
+function formatFileSize(bytes) {
+  if (!bytes) return "0 B";
+
+  const units = ["B", "KB", "MB", "GB"];
+  let size = bytes;
+  let unitIndex = 0;
+
+  while (size >= 1024 && unitIndex < units.length - 1) {
+    size /= 1024;
+    unitIndex++;
+  }
+
+  return `${size.toFixed(size >= 10 || unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
+function formatDate(date) {
+  if (!date) return "—";
+
+  return new Date(date).toLocaleDateString("en-US", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function formatDateTime(date) {
+  if (!date) return "—";
+
+  return new Date(date).toLocaleString("en-US", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function publicationYear(date) {
+  const match = /^(\d{4})/.exec(String(date || ""));
+  return match ? match[1] : null;
+}
+
+function authorLine(authors) {
+  if (!authors?.length) return null;
+  return authors.length > 2 ? `${authors[0]} et al.` : authors.join(" & ");
+}
 
 function Documents() {
+  // The current page of rows, and the totals that came with it.
   const [documents, setDocuments] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [statusCounts, setStatusCounts] = useState(null);
+  const [library, setLibrary] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  // Query: searching and filtering happen on the server, across every page.
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(readPageSize);
+  const [loadedKey, setLoadedKey] = useState(null);
   const [selectedDocument, setSelectedDocument] = useState(null);
   const [processingStatus, setProcessingStatus] = useState(null);
   const [batchLimit, setBatchLimit] = useState(3);
@@ -39,6 +151,13 @@ function Documents() {
   const wasProcessingRef = useRef(false);
   const pollingRef = useRef(false);
   const messageTimeoutRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const librarySectionRef = useRef(null);
+  // The latest query, read by loadDocuments so background refreshes (while
+  // processing) reload the page the user is looking at.
+  const queryRef = useRef({ page: 1, pageSize, search: "", status: "all" });
+  // Only the newest request may update the table.
+  const requestIdRef = useRef(0);
 
   const showTemporaryMessage = useCallback((message) => {
     setActionMessage(message);
@@ -53,14 +172,40 @@ function Documents() {
     }, 4000);
   }, []);
 
+  // Loads the page described by queryRef. `silent` is for background refreshes
+  // while processing: they never show loading or replace the table with an error.
   const loadDocuments = useCallback(async (silent = false) => {
+    const query = queryRef.current;
+    const requestId = ++requestIdRef.current;
+
     try {
-      // Do not set state before the first await. This keeps the initial
-      // loading effect compatible with React's set-state-in-effect rule.
-      const data = await getDocuments(100, 0);
+      // Do not set state before the first await. This keeps the loading
+      // effect compatible with React's set-state-in-effect rule.
+      const data = await getDocuments({
+        limit: query.pageSize,
+        offset: (query.page - 1) * query.pageSize,
+        search: query.search,
+        status: query.status,
+      });
+
+      if (requestId !== requestIdRef.current) return;
+
       const updatedDocuments = data.documents || [];
+      const matching = data.total ?? updatedDocuments.length;
+
+      // The page no longer exists (e.g. its rows moved to another status
+      // while filtering): go to the last page, which triggers a new load.
+      const lastPage = Math.max(1, Math.ceil(matching / query.pageSize));
+      if (query.page > lastPage) {
+        setPage(lastPage);
+        return;
+      }
 
       setDocuments(updatedDocuments);
+      setTotal(matching);
+      setStatusCounts(data.status_counts || null);
+      setLibrary(data.library || null);
+      setLoadedKey(queryKey(query));
       setSelectedDocument((currentDocument) => {
         if (!currentDocument) return currentDocument;
 
@@ -73,45 +218,87 @@ function Documents() {
 
       if (!silent) setError("");
     } catch (err) {
+      if (requestId !== requestIdRef.current) return;
+
       if (!silent) {
         setError(err.message || "Failed to load documents.");
+        setLoadedKey(queryKey(query));
       }
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && requestId === requestIdRef.current) setLoading(false);
     }
   }, []);
 
-  // Initial fetch: update state only after the asynchronous request resolves.
-  // Keeping this request inside the effect avoids synchronous setState-in-effect warnings.
+  // A visible reload (Refresh / Try again): show loading, then fetch.
+  const reloadDocuments = () => {
+    setLoading(true);
+    void loadDocuments();
+  };
+
+  // Keep queryRef in step with the query state, then load that page whenever
+  // it changes (also the initial load).
   useEffect(() => {
-    let cancelled = false;
+    queryRef.current = { page, pageSize, search: debouncedSearch, status: statusFilter };
+    void loadDocuments();
+  }, [page, pageSize, debouncedSearch, statusFilter, loadDocuments]);
 
-    async function fetchInitialDocuments() {
-      try {
-        const data = await getDocuments(100, 0);
-
-        if (cancelled) return;
-
-        const updatedDocuments = data.documents || [];
-        setDocuments(updatedDocuments);
-        setError("");
-      } catch (err) {
-        if (!cancelled) {
-          setError(err.message || "Failed to load documents.");
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
+  // Search runs on the server, so wait for a pause in typing.
+  useEffect(() => {
+    const value = searchQuery.trim();
+    const timeoutId = setTimeout(() => {
+      // A new search starts again from the first page.
+      if (queryRef.current.search !== value) {
+        setDebouncedSearch(value);
+        setPage(1);
       }
+    }, SEARCH_DEBOUNCE_MS);
+
+    return () => clearTimeout(timeoutId);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PAGE_SIZE_KEY, String(pageSize));
+    } catch {
+      // The choice still applies for this visit.
     }
+  }, [pageSize]);
 
-    void fetchInitialDocuments();
+  const changeStatusFilter = (status) => {
+    setStatusFilter(status);
+    setPage(1);
+  };
 
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const changePageSize = (size) => {
+    // Keep the first row on screen in view: open the page that contains it.
+    setPage((current) => Math.floor(((current - 1) * pageSize) / size) + 1);
+    setPageSize(size);
+  };
+
+  const goToPage = (nextPage) => {
+    setPage(nextPage);
+
+    // Scroll only the content area, back to the top of the Library section.
+    // (scrollIntoView would also scroll the layout itself, moving the sidebar.)
+    const section = librarySectionRef.current;
+    const scroller = section?.closest("main");
+    if (section && scroller) {
+      scroller.scrollTo({
+        top:
+          section.getBoundingClientRect().top -
+          scroller.getBoundingClientRect().top +
+          scroller.scrollTop -
+          16,
+        behavior: "smooth",
+      });
+    }
+  };
+
+  const clearSearch = () => {
+    setSearchQuery("");
+    setDebouncedSearch("");
+    setPage(1);
+  };
 
   // Check processing status once on page load. Continue polling only while a
   // processing job is active; the recursive timeout avoids overlapping requests.
@@ -206,16 +393,21 @@ function Documents() {
     };
   }, []);
 
+  // Escape closes the details dialog; Ctrl/Cmd + K focuses the search field.
   useEffect(() => {
-    function handleEscape(event) {
+    function handleKeyDown(event) {
       if (event.key === "Escape") {
         setSelectedDocument(null);
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
       }
     }
 
-    window.addEventListener("keydown", handleEscape);
+    window.addEventListener("keydown", handleKeyDown);
 
-    return () => window.removeEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
   async function handleSingleProcessing(document) {
@@ -278,781 +470,911 @@ function Documents() {
     }
   }
 
-  const filteredDocuments = documents.filter((document) => {
-    const query = searchQuery.toLowerCase();
+  // Whole-library totals from the server (the stat cards and processing panel).
+  const stats = useMemo(
+    () => ({
+      total: library?.total ?? 0,
+      completed: library?.completed ?? 0,
+      pending: library?.pending ?? 0,
+      processing: library?.processing ?? 0,
+      failed: library?.failed ?? 0,
+      totalSize: library?.total_size ?? 0,
+      totalChunks: library?.total_chunks ?? 0,
+    }),
+    [library],
+  );
 
-    return (
-      (document.title || "").toLowerCase().includes(query) ||
-      (document.original_filename || "").toLowerCase().includes(query) ||
-      (document.source_name || "").toLowerCase().includes(query)
-    );
-  });
-
-  const stats = {
-    total: documents.length,
-    completed: documents.filter(
-      (document) => document.processing_status === "completed",
-    ).length,
-    pending: documents.filter(
-      (document) => document.processing_status === "pending",
-    ).length,
-    failed: documents.filter(
-      (document) => document.processing_status === "failed",
-    ).length,
+  // Matches for the current search, per status (the filter tabs). Without a
+  // search these equal the library totals.
+  const tabCounts = statusCounts || {
+    all: stats.total,
+    completed: stats.completed,
+    pending: stats.pending,
+    processing: stats.processing,
+    failed: stats.failed,
   };
 
-  function formatFileSize(bytes) {
-    if (!bytes) return "0 B";
+  const isRunning = Boolean(processingStatus?.is_running);
+  const hasFilters = statusFilter !== "all" || debouncedSearch !== "";
+  // The rows on screen belong to an older query while a new page loads.
+  const currentKey = queryKey({ page, pageSize, search: debouncedSearch, status: statusFilter });
+  const fetching = !loading && loadedKey !== currentKey;
+  const searchPending = searchQuery.trim() !== debouncedSearch;
+  const clearFilters = () => {
+    clearSearch();
+    setStatusFilter("all");
+  };
 
-    const units = ["B", "KB", "MB", "GB"];
-    let size = bytes;
-    let unitIndex = 0;
+  const filterTabs = [
+    { id: "all", label: "All", count: tabCounts.all },
+    { id: "completed", label: "Indexed", count: tabCounts.completed },
+    { id: "pending", label: "Pending", count: tabCounts.pending },
+    // Only shown while something is processing (or it is the active filter).
+    ...(tabCounts.processing > 0 || statusFilter === "processing"
+      ? [{ id: "processing", label: "Processing", count: tabCounts.processing }]
+      : []),
+    { id: "failed", label: "Failed", count: tabCounts.failed },
+  ];
 
-    while (size >= 1024 && unitIndex < units.length - 1) {
-      size /= 1024;
-      unitIndex++;
-    }
-
-    return `${size.toFixed(1)} ${units[unitIndex]}`;
-  }
-
-  function formatDate(date) {
-    if (!date) return "—";
-
-    return new Date(date).toLocaleDateString("en-IN", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-    });
-  }
-
-  function formatDateTime(date) {
-    if (!date) return "—";
-
-    return new Date(date).toLocaleString("en-IN", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  }
-
-  function getStatus(status) {
-    const styles = {
-      completed: "bg-emerald-50 text-emerald-700 ring-emerald-200",
-      pending: "bg-amber-50 text-amber-700 ring-amber-200",
-      processing: "bg-blue-50 text-blue-700 ring-blue-200",
-      failed: "bg-red-50 text-red-700 ring-red-200",
-    };
-
-    const icons = {
-      completed: CheckCircle2,
-      pending: Clock,
-      processing: LoaderCircle,
-      failed: AlertCircle,
-    };
-
-    const Icon = icons[status] || Clock;
-
-    return (
-      <span
-        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ring-1 ring-inset ${
-          styles[status] || styles.pending
-        }`}
-      >
-        <Icon size={13} />
-        {status}
-      </span>
-    );
-  }
+  const indexedPercent = stats.total ? Math.round((stats.completed / stats.total) * 100) : 0;
 
   return (
-    <div className="space-y-6">
-      {/* Page Header */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold text-slate-900">
-            Document Management
-          </h1>
-
-          <p className="mt-1 text-sm text-slate-500">
-            Manage registered research papers and their processing status.
+    <div className="mx-auto max-w-6xl pb-12">
+      {/* Page header */}
+      <header className="mb-7 flex flex-col gap-5 md:flex-row md:items-end md:justify-between">
+        <div className="min-w-0">
+          <h1 className="text-3xl font-bold tracking-tight text-slate-900">Documents</h1>
+          <p className="mt-2 max-w-2xl text-[15px] leading-relaxed text-slate-500">
+            Every paper registered in your knowledge base, and its progress from download to
+            searchable index.
           </p>
         </div>
-
-        <button
-          onClick={() => {
-            setLoading(true);
-            void loadDocuments();
-          }}
-          disabled={loading}
-          className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
-        >
-          <RefreshCw size={16} className={loading ? "animate-spin" : ""} />
-          Refresh
-        </button>
-      </div>
-
-      {/* Statistics */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard
-          title="Registered Documents"
-          value={stats.total}
-          icon={Database}
-          iconColor="text-slate-600"
-          iconBg="bg-slate-100"
-        />
-
-        <StatCard
-          title="Indexed"
-          value={stats.completed}
-          icon={CheckCircle2}
-          iconColor="text-emerald-600"
-          iconBg="bg-emerald-50"
-        />
-
-        <StatCard
-          title="Pending"
-          value={stats.pending}
-          icon={Clock}
-          iconColor="text-amber-600"
-          iconBg="bg-amber-50"
-        />
-
-        <StatCard
-          title="Failed"
-          value={stats.failed}
-          icon={AlertCircle}
-          iconColor="text-red-600"
-          iconBg="bg-red-50"
-        />
-      </div>
-
-      {/* Document Processing Controls */}
-      <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h2 className="font-semibold text-slate-900">Document Processing</h2>
-            <p className="mt-1 text-sm text-slate-500">
-              Process pending documents individually or in a limited batch.
-            </p>
-          </div>
-
-          {processingStatus?.is_running && (
-            <span className="inline-flex w-fit items-center gap-2 rounded-full bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700">
-              <LoaderCircle size={14} className="animate-spin" />
-              Processing in progress
-            </span>
-          )}
-        </div>
-
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-          <div>
-            <label
-              htmlFor="batch-size"
-              className="mb-1.5 block text-xs font-medium text-slate-600"
-            >
-              Batch size
-            </label>
-            <select
-              id="batch-size"
-              value={batchLimit}
-              onChange={(event) => setBatchLimit(Number(event.target.value))}
-              disabled={processingStatus?.is_running || processingAction}
-              className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none focus:border-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {[1, 2, 3, 5].map((size) => (
-                <option key={size} value={size}>
-                  {size} document{size > 1 ? "s" : ""}
-                </option>
-              ))}
-            </select>
-          </div>
-
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            onClick={handleBatchProcessing}
-            disabled={
-              processingStatus?.is_running || processingAction || stats.pending === 0
-            }
-            className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+            onClick={reloadDocuments}
+            disabled={loading}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-sm transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-50"
           >
-            {processingAction ? (
-              <LoaderCircle size={16} className="animate-spin" />
-            ) : (
-              <Play size={16} />
-            )}
-            Process Pending Documents
+            <RefreshCw size={16} className={loading ? "animate-spin" : ""} />
+            Refresh
           </button>
-        </div>
-
-        {actionMessage && (
-          <div
-            role="status"
-            className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-sm text-emerald-700"
+          <Link
+            to="/admin/discovery"
+            className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm shadow-indigo-600/20 transition hover:bg-indigo-700"
           >
-            <CheckCircle2 size={16} className="shrink-0" />
-            <span>{actionMessage}</span>
-          </div>
-        )}
+            <Compass size={16} />
+            Discover papers
+          </Link>
+        </div>
+      </header>
 
-        {actionError && (
-          <p role="alert" className="text-sm text-red-600">
-            {actionError}
-          </p>
-        )}
-
-        {processingStatus?.is_running && (
-          <div className="space-y-3 rounded-lg bg-blue-50 p-4">
-            {/*
-              progress_percent is calculated by the backend from actual
-              pipeline stages and completed embedding attempts.
-            */}
-            <div className="flex justify-between gap-3 text-sm">
-              <span className="font-medium text-blue-900">
-                {processingStatus.mode === "batch"
-                  ? "Overall batch progress"
-                  : "Individual document progress"}
-              </span>
-              <span className="font-semibold tabular-nums text-blue-700">
-                {Math.min(
-                  100,
-                  Math.max(0, Number(processingStatus.progress_percent) || 0),
-                ).toFixed(1)}
-                %
-              </span>
-            </div>
-
-            <div
-              className="h-2.5 overflow-hidden rounded-full bg-blue-100"
-              role="progressbar"
-              aria-label="Document processing progress"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={Math.min(
-                100,
-                Math.max(0, Number(processingStatus.progress_percent) || 0),
-              )}
-            >
-              <div
-                className="h-full rounded-full bg-blue-600 transition-[width] duration-500 ease-out"
-                style={{
-                  width: `${Math.min(
-                    100,
-                    Math.max(0, Number(processingStatus.progress_percent) || 0),
-                  )}%`,
-                }}
-              />
-            </div>
-
-            <div className="flex flex-wrap gap-x-4 gap-y-2 text-xs text-slate-600">
-              <span>Completed: {processingStatus.completed || 0}</span>
-              <span>Failed: {processingStatus.failed || 0}</span>
-              <span>
-                Documents: {processingStatus.processed || 0}/
-                {processingStatus.total || 0}
-              </span>
-              <span>
-                Remaining: {Math.max(
-                  0,
-                  (processingStatus.total || 0) -
-                    (processingStatus.processed || 0),
-                )}
-              </span>
-            </div>
-
-            {processingStatus.current_document && (
-              <p className="break-words text-xs text-blue-800">
-                Currently processing:{" "}
-                <strong>{processingStatus.current_document.title}</strong>
-              </p>
-            )}
-
-            {processingStatus.current_stage && (
-              <div className="space-y-1 border-t border-blue-100 pt-3">
-                <p className="text-sm font-semibold text-blue-900">
-                  {processingStatus.current_stage}
-                </p>
-                {processingStatus.current_details && (
-                  <p className="text-xs text-blue-700">
-                    {processingStatus.current_details}
-                  </p>
-                )}
-              </div>
-            )}
-
-            {(processingStatus.total_chunks || 0) > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                <span>
-                  Embedding attempts:{" "}
-                  <strong>
-                    {processingStatus.completed_chunks || 0}/
-                    {processingStatus.total_chunks}
-                  </strong>
-                </span>
-                <span>
-                  Successful: {processingStatus.successful_chunks || 0}
-                  {" · "}
-                  Failed: {processingStatus.failed_chunks || 0}
-                </span>
-              </div>
-            )}
-          </div>
-        )}
+      {/* Statistics: each card filters the table */}
+      <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard
+          label="All documents"
+          value={stats.total}
+          detail={`${formatFileSize(stats.totalSize)} · ${stats.totalChunks.toLocaleString()} chunks`}
+          Icon={Database}
+          tone="slate"
+          active={statusFilter === "all"}
+          onClick={() => changeStatusFilter("all")}
+          loading={loading}
+        />
+        <StatCard
+          label="Indexed"
+          value={stats.completed}
+          detail={stats.total ? `${indexedPercent}% of the library is searchable` : "Nothing indexed yet"}
+          Icon={CircleCheck}
+          tone="emerald"
+          active={statusFilter === "completed"}
+          onClick={() => changeStatusFilter("completed")}
+          loading={loading}
+        />
+        <StatCard
+          label="Pending"
+          value={stats.pending}
+          detail={
+            stats.processing
+              ? `${stats.processing} processing now`
+              : stats.pending
+              ? "Waiting to be processed"
+              : "Nothing waiting"
+          }
+          Icon={Clock}
+          tone="amber"
+          active={statusFilter === "pending"}
+          onClick={() => changeStatusFilter("pending")}
+          loading={loading}
+        />
+        <StatCard
+          label="Failed"
+          value={stats.failed}
+          detail={stats.failed ? "Need a retry" : "No failures"}
+          Icon={CircleAlert}
+          tone="red"
+          active={statusFilter === "failed"}
+          onClick={() => changeStatusFilter("failed")}
+          loading={loading}
+        />
       </div>
 
-      {/* Documents Table */}
-      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-        <div className="flex flex-col gap-3 border-b border-slate-200 p-4 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h2 className="font-semibold text-slate-900">Registered Papers</h2>
-
-            <p className="mt-1 text-sm text-slate-500">
-              {filteredDocuments.length} documents displayed
-            </p>
-          </div>
-
-          <div className="relative w-full sm:max-w-xs">
-            <Search
-              size={16}
-              className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
-            />
-
-            <input
-              type="text"
-              placeholder="Search documents..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full rounded-lg border border-slate-200 py-2 pl-9 pr-3 text-sm outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
-            />
-          </div>
-        </div>
-
-        {loading ? (
-          <div className="flex min-h-64 items-center justify-center">
-            <div className="flex items-center gap-3 text-slate-500">
-              <LoaderCircle size={20} className="animate-spin" />
-              <span className="text-sm">Loading documents...</span>
+      {/* Processing */}
+      <section className="mb-8 rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <div className="flex flex-col gap-4 p-5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex min-w-0 items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
+              <Cpu size={19} />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-slate-900">Processing</h2>
+              <p className="mt-0.5 text-sm text-slate-500">
+                {isRunning
+                  ? "Documents are being split into chunks and embedded for search."
+                  : stats.pending > 0
+                  ? `${stats.pending} document${stats.pending === 1 ? " is" : "s are"} waiting to be chunked and embedded for search.`
+                  : "Every registered document has been processed."}
+              </p>
             </div>
           </div>
-        ) : error ? (
-          <div className="flex min-h-64 flex-col items-center justify-center gap-3 px-6 text-center">
-            <AlertCircle size={32} className="text-red-500" />
-            <p className="text-sm text-red-600">{error}</p>
 
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-slate-500">Batch size</span>
+              <div role="radiogroup" aria-label="Batch size" className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                {BATCH_SIZES.map((size) => (
+                  <button
+                    key={size}
+                    type="button"
+                    role="radio"
+                    aria-checked={batchLimit === size}
+                    onClick={() => setBatchLimit(size)}
+                    disabled={isRunning || processingAction}
+                    className={`min-w-8 rounded-md px-2 py-1 text-xs font-semibold tabular-nums transition disabled:cursor-not-allowed ${
+                      batchLimit === size
+                        ? "bg-indigo-600 text-white shadow-sm"
+                        : "text-slate-500 hover:bg-white hover:text-slate-800"
+                    }`}
+                  >
+                    {size}
+                  </button>
+                ))}
+              </div>
+            </div>
             <button
-              onClick={loadDocuments}
-              className="rounded-lg bg-slate-900 px-4 py-2 text-sm text-white hover:bg-slate-800"
+              type="button"
+              onClick={handleBatchProcessing}
+              disabled={isRunning || processingAction || stats.pending === 0}
+              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-indigo-600/40 disabled:shadow-none"
             >
-              Try again
+              {processingAction ? <LoaderCircle size={16} className="animate-spin" /> : <Play size={16} />}
+              {stats.pending > 0
+                ? `Process ${Math.min(batchLimit, stats.pending)} pending`
+                : "Nothing to process"}
             </button>
           </div>
-        ) : filteredDocuments.length === 0 ? (
-          <div className="flex min-h-64 flex-col items-center justify-center gap-3 px-6 text-center">
-            <FileText size={36} className="text-slate-300" />
+        </div>
 
-            <div>
-              <p className="font-medium text-slate-700">No documents found</p>
+        {isRunning && <ProcessingProgress status={processingStatus} />}
 
-              <p className="mt-1 text-sm text-slate-500">
-                {searchQuery
-                  ? "Try a different search term."
-                  : "Registered research papers will appear here."}
-              </p>
-            </div>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[1050px] text-left">
-              <thead className="bg-slate-50">
-                <tr>
-                  <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Document
-                  </th>
-
-                  <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Source
-                  </th>
-
-                  <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Status
-                  </th>
-
-                  <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Chunks
-                  </th>
-
-                  <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    File Size
-                  </th>
-
-                  <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Registered
-                  </th>
-                  <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Actions
-                  </th>
-                </tr>
-              </thead>
-
-              <tbody className="divide-y divide-slate-100">
-                {filteredDocuments.map((document) => (
-                  <tr
-                    key={document.document_id}
-                    onClick={() => setSelectedDocument(document)}
-                    className="cursor-pointer transition hover:bg-blue-50/50"
-                    title="Click to view document details"
-                  >
-                    <td className="px-5 py-4">
-                      <div className="flex items-start gap-3">
-                        <div className="mt-1 rounded-lg bg-blue-50 p-2 text-blue-600">
-                          <FileText size={18} />
-                        </div>
-
-                        <div className="min-w-0">
-                          <p className="max-w-md font-medium text-slate-800">
-                            {document.title || document.original_filename}
-                          </p>
-
-                          <p className="mt-1 text-xs text-slate-500">
-                            {document.original_filename}
-                          </p>
-
-                          {document.processing_status === "failed" &&
-                            document.processing_error && (
-                              <p className="mt-2 max-w-md text-xs text-red-600">
-                                {document.processing_error}
-                              </p>
-                            )}
-                        </div>
-                      </div>
-                    </td>
-
-                    <td className="px-5 py-4">
-                      <span className="rounded-md bg-slate-100 px-2 py-1 text-xs font-medium text-slate-700">
-                        {document.source_name}
-                      </span>
-                    </td>
-
-                    <td className="px-5 py-4">
-                      {getStatus(document.processing_status)}
-                    </td>
-
-                    <td className="px-5 py-4 text-sm text-slate-700">
-                      {document.chunk_count}
-                    </td>
-
-                    <td className="px-5 py-4 text-sm text-slate-700">
-                      {formatFileSize(document.file_size)}
-                    </td>
-
-                    <td className="px-5 py-4 text-sm text-slate-500">
-                      {formatDate(document.created_at)}
-                    </td>
-                    <td className="px-5 py-4">
-                      {document.processing_status === "pending" && (
-                        <button
-                          type="button"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            handleSingleProcessing(document);
-                          }}
-                          disabled={
-                            processingStatus?.is_running ||
-                            processingDocumentId === document.document_id
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 px-3 py-2 text-xs font-medium text-blue-700 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {processingDocumentId === document.document_id ? (
-                            <LoaderCircle size={14} className="animate-spin" />
-                          ) : (
-                            <Play size={14} />
-                          )}
-                          Process
-                        </button>
-                      )}
-
-                      {document.processing_status === "failed" && (
-                        <button
-                          type="button"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            handleSingleProcessing(document);
-                          }}
-                          disabled={
-                            processingStatus?.is_running ||
-                            processingDocumentId === document.document_id
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-700 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {processingDocumentId === document.document_id ? (
-                            <LoaderCircle size={14} className="animate-spin" />
-                          ) : (
-                            <RotateCcw size={14} />
-                          )}
-                          Retry
-                        </button>
-                      )}
-
-                      {document.processing_status === "processing" && (
-                        <span className="inline-flex items-center gap-1.5 text-xs text-blue-600">
-                          <LoaderCircle size={14} className="animate-spin" />
-                          Processing
-                        </span>
-                      )}
-
-                      {document.processing_status === "completed" && (
-                        <span className="text-xs text-emerald-600">Completed</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        {(actionMessage || actionError) && (
+          <div className="space-y-2 border-t border-slate-100 px-5 py-3">
+            {actionMessage && (
+              <div role="status" className="flex items-center gap-2 text-sm text-emerald-700">
+                <CircleCheck size={16} className="shrink-0" />
+                <span>{actionMessage}</span>
+              </div>
+            )}
+            {actionError && (
+              <div role="alert" className="flex items-center gap-2 text-sm text-red-700">
+                <CircleAlert size={16} className="shrink-0" />
+                <span className="min-w-0 flex-1">{actionError}</span>
+                <button
+                  type="button"
+                  onClick={() => setActionError("")}
+                  aria-label="Dismiss"
+                  className="rounded-md p-1 opacity-70 transition hover:opacity-100"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            )}
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Document Details Modal */}
+      {/* Library */}
+      <section aria-label="Registered documents" ref={librarySectionRef}>
+        <div>
+          <h2 className="text-lg font-semibold text-slate-900">Library</h2>
+          <p className="mt-0.5 text-sm text-slate-500">
+            {loading
+              ? "Loading documents…"
+              : hasFilters
+              ? `${total.toLocaleString()} matching document${total === 1 ? "" : "s"} of ${stats.total.toLocaleString()} · newest first`
+              : `${stats.total.toLocaleString()} document${stats.total === 1 ? "" : "s"} · newest first`}
+          </p>
+        </div>
+
+        {/* Toolbar: solid page-coloured backing so rows never show through.
+            Sticky elements stop at the scroll container's padding edge, and AdminLayout's
+            <main> has p-4 / sm:p-6 / lg:p-8: the negative top (and matching padding)
+            pulls the backing up over that padding strip. */}
+        <div className="sticky -top-4 z-20 -mx-2 mb-2 bg-slate-50 px-2 pt-4 pb-3 sm:-top-6 sm:pt-6 lg:-top-8 lg:pt-8">
+          <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2.5 shadow-sm lg:flex-row lg:items-center lg:justify-between">
+            <div role="tablist" aria-label="Filter by status" className="inline-flex flex-wrap self-start rounded-lg bg-slate-100 p-0.5">
+              {filterTabs.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={statusFilter === tab.id}
+                  onClick={() => changeStatusFilter(tab.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold transition ${
+                    statusFilter === tab.id
+                      ? "bg-white text-slate-900 shadow-sm"
+                      : "text-slate-500 hover:text-slate-800"
+                  }`}
+                >
+                  {tab.id !== "all" && (
+                    <span className={`h-1.5 w-1.5 rounded-full ${STATUS_META[tab.id].dot}`} aria-hidden="true" />
+                  )}
+                  {tab.label}
+                  <span className={`rounded px-1 tabular-nums ${statusFilter === tab.id ? "bg-slate-100 text-slate-600" : "text-slate-400"}`}>
+                    {tab.count}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <div className="group flex h-9 w-full items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 transition focus-within:border-indigo-400 focus-within:bg-white focus-within:ring-4 focus-within:ring-indigo-100 lg:w-80">
+              {searchPending || (fetching && debouncedSearch) ? (
+                <LoaderCircle size={15} className="shrink-0 animate-spin text-indigo-500" aria-label="Searching" />
+              ) : (
+                <Search size={15} className="shrink-0 text-slate-400 group-focus-within:text-indigo-500" />
+              )}
+              <input
+                ref={searchInputRef}
+                type="text"
+                placeholder="Search all documents: title, author, DOI…"
+                aria-label="Search all documents"
+                maxLength={200}
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+                className="w-full bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400"
+              />
+              {searchQuery ? (
+                <button
+                  type="button"
+                  onClick={clearSearch}
+                  aria-label="Clear search"
+                  className="rounded p-0.5 text-slate-400 transition hover:bg-slate-200 hover:text-slate-600"
+                >
+                  <X size={14} />
+                </button>
+              ) : (
+                <kbd className="hidden shrink-0 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 font-sans text-[10px] font-medium text-slate-400 sm:inline">
+                  Ctrl K
+                </kbd>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+          {loading ? (
+            <TableSkeleton />
+          ) : error ? (
+            <div className="flex min-h-64 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-red-50 text-red-600">
+                <CircleAlert size={22} />
+              </div>
+              <div>
+                <p className="font-semibold text-slate-900">Couldn’t load documents</p>
+                <p className="mt-1 text-sm text-slate-500">{error}</p>
+              </div>
+              <button
+                type="button"
+                onClick={reloadDocuments}
+                className="mt-1 inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
+              >
+                <RefreshCw size={15} />
+                Try again
+              </button>
+            </div>
+          ) : stats.total === 0 ? (
+            <div className="flex min-h-64 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
+                <FileText size={22} />
+              </div>
+              <div>
+                <p className="font-semibold text-slate-900">No documents yet</p>
+                <p className="mt-1 max-w-sm text-sm text-slate-500">
+                  Find papers in Research Discovery and add them to your library. They will appear here.
+                </p>
+              </div>
+              <Link
+                to="/admin/discovery"
+                className="mt-1 inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-700"
+              >
+                <Compass size={15} />
+                Discover papers
+              </Link>
+            </div>
+          ) : documents.length === 0 ? (
+            <div className="flex min-h-48 flex-col items-center justify-center gap-2 px-6 py-10 text-center">
+              <Search size={22} className="text-slate-300" />
+              <p className="font-semibold text-slate-900">No documents match</p>
+              <p className="text-sm text-slate-500">
+                Try a different search term or status.{" "}
+                <button type="button" onClick={clearFilters} className="font-semibold text-indigo-600 hover:underline">
+                  Clear filters
+                </button>
+              </p>
+            </div>
+          ) : (
+            <>
+            <div
+              className={`overflow-x-auto transition-opacity ${fetching ? "opacity-60" : ""}`}
+              aria-busy={fetching}
+            >
+              <table className="w-full min-w-[820px] text-left">
+                <thead className="border-b border-slate-200 bg-slate-50">
+                  <tr className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <th scope="col" className="px-5 py-3">Document</th>
+                    <th scope="col" className="px-4 py-3">Source</th>
+                    <th scope="col" className="px-4 py-3">Status</th>
+                    <th scope="col" className="px-4 py-3">Index</th>
+                    <th scope="col" className="px-4 py-3">Added</th>
+                    <th scope="col" className="px-5 py-3 text-right">
+                      <span className="sr-only">Actions</span>
+                    </th>
+                  </tr>
+                </thead>
+
+                <tbody className="divide-y divide-slate-100">
+                  {documents.map((document) => (
+                    <DocumentRow
+                      key={document.document_id}
+                      document={document}
+                      onOpen={() => setSelectedDocument(document)}
+                      onProcess={() => handleSingleProcessing(document)}
+                      processDisabled={isRunning || processingDocumentId === document.document_id}
+                      starting={processingDocumentId === document.document_id}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <Pagination
+              page={page}
+              pageSize={pageSize}
+              total={total}
+              fetching={fetching}
+              onPageChange={goToPage}
+              onPageSizeChange={changePageSize}
+            />
+            </>
+          )}
+        </div>
+      </section>
+
+      {/* Document details */}
       {selectedDocument && (
         <DocumentDetailsModal
           document={selectedDocument}
           onClose={() => setSelectedDocument(null)}
-          formatFileSize={formatFileSize}
-          formatDate={formatDate}
-          formatDateTime={formatDateTime}
-          getStatus={getStatus}
+          onProcess={() => handleSingleProcessing(selectedDocument)}
+          processDisabled={isRunning || processingDocumentId === selectedDocument.document_id}
+          starting={processingDocumentId === selectedDocument.document_id}
         />
       )}
     </div>
   );
 }
 
-function DocumentDetailsModal({
-  document,
-  onClose,
-  formatFileSize,
-  formatDate,
-  formatDateTime,
-  getStatus,
-}) {
+/* -------------------------------------------------------------------------- */
+
+const STAT_TONES = {
+  slate: { icon: "bg-slate-100 text-slate-600", ring: "border-slate-400 ring-slate-400" },
+  emerald: { icon: "bg-emerald-50 text-emerald-600", ring: "border-emerald-500 ring-emerald-500" },
+  amber: { icon: "bg-amber-50 text-amber-600", ring: "border-amber-500 ring-amber-500" },
+  red: { icon: "bg-red-50 text-red-600", ring: "border-red-500 ring-red-500" },
+};
+
+function StatCard({ label, value, detail, Icon, tone, active, onClick, loading }) {
+  const styles = STAT_TONES[tone];
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm"
-      onClick={onClose}
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      className={`group rounded-2xl border bg-white p-4 text-left shadow-sm transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 ${
+        active ? `ring-1 ${styles.ring}` : "border-slate-200 hover:border-slate-300 hover:shadow-md"
+      }`}
     >
-      <div
-        className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white shadow-2xl"
-        onClick={(event) => event.stopPropagation()}
-      >
-        {/* Modal Header */}
-        <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-slate-200 bg-white px-6 py-5">
-          <div className="flex items-start gap-3">
-            <div className="rounded-xl bg-blue-50 p-3 text-blue-600">
-              <FileText size={22} />
-            </div>
+      <div className="flex items-start justify-between gap-3">
+        <p className="text-sm font-medium text-slate-500">{label}</p>
+        <div className={`flex h-8 w-8 items-center justify-center rounded-lg ${styles.icon}`}>
+          <Icon size={17} />
+        </div>
+      </div>
+      {loading ? (
+        <div className="mt-2 h-8 w-14 animate-pulse rounded-md bg-slate-100" />
+      ) : (
+        <p className="mt-1 text-3xl font-bold tabular-nums tracking-tight text-slate-900">{value}</p>
+      )}
+      <p className="mt-1 truncate text-xs text-slate-500">{loading ? " " : detail}</p>
+    </button>
+  );
+}
 
-            <div>
-              <h2 className="text-lg font-semibold text-slate-900">
-                Document Details
-              </h2>
+function StatusBadge({ status }) {
+  const meta = STATUS_META[status] || STATUS_META.pending;
+  const { Icon } = meta;
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${meta.badge}`}>
+      <Icon size={12} className={status === "processing" ? "animate-spin" : ""} />
+      {meta.label}
+    </span>
+  );
+}
 
-              <p className="mt-1 text-sm text-slate-500">
-                Complete metadata and processing information
-              </p>
-            </div>
+function ProcessButton({ status, onClick, disabled, starting, size = "sm" }) {
+  if (status !== "pending" && status !== "failed") return null;
+  const retry = status === "failed";
+  const Icon = starting ? LoaderCircle : retry ? RotateCcw : Play;
+  const sizing = size === "md" ? "px-4 py-2.5 text-sm" : "px-2.5 py-1.5 text-xs";
+  return (
+    <button
+      type="button"
+      onClick={(event) => {
+        event.stopPropagation();
+        onClick();
+      }}
+      disabled={disabled}
+      className={`inline-flex items-center gap-1.5 rounded-lg border font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${sizing} ${
+        retry
+          ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+          : "border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+      }`}
+    >
+      <Icon size={14} className={starting ? "animate-spin" : ""} />
+      {retry ? "Retry" : "Process"}
+    </button>
+  );
+}
+
+function DocumentRow({ document, onOpen, onProcess, processDisabled, starting }) {
+  const status = document.processing_status;
+  const title = document.title || document.original_filename;
+  const authors = authorLine(document.authors);
+  const year = publicationYear(document.published_date);
+
+  return (
+    <tr
+      onClick={onOpen}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onOpen();
+        }
+      }}
+      tabIndex={0}
+      aria-label={`View details for ${title}`}
+      className="group cursor-pointer align-top transition-colors hover:bg-slate-50 focus-visible:bg-slate-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-500"
+    >
+      <td className="px-5 py-4">
+        <div className="flex items-start gap-3">
+          <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+            <FileText size={17} />
           </div>
+          <div className="min-w-0">
+            <p className="line-clamp-2 max-w-xl text-sm font-semibold leading-snug text-slate-900 group-hover:text-indigo-700">
+              {title}
+            </p>
+            {(authors || year) && (
+              <p className="mt-1 truncate text-xs text-slate-500">
+                {[authors, year].filter(Boolean).join(" · ")}
+              </p>
+            )}
+            {status === "failed" && document.processing_error && (
+              <p className="mt-1.5 flex max-w-xl items-start gap-1.5 text-xs text-red-600">
+                <CircleAlert size={13} className="mt-px shrink-0" />
+                <span className="line-clamp-2">{document.processing_error}</span>
+              </p>
+            )}
+          </div>
+        </div>
+      </td>
 
-          <button
-            onClick={onClose}
-            className="rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
-            aria-label="Close modal"
+      <td className="px-4 py-4">
+        <span className="inline-block whitespace-nowrap rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+          {sourceLabel(document.source_name)}
+        </span>
+      </td>
+
+      <td className="px-4 py-4">
+        <StatusBadge status={status} />
+        {status === "completed" && document.processed_at && (
+          <p className="mt-1 whitespace-nowrap text-[11px] text-slate-400">{formatDate(document.processed_at)}</p>
+        )}
+      </td>
+
+      <td className="px-4 py-4 text-sm">
+        <p className="whitespace-nowrap font-medium tabular-nums text-slate-700">
+          {status === "completed" ? `${(document.chunk_count ?? 0).toLocaleString()} chunks` : "—"}
+        </p>
+        <p className="mt-0.5 whitespace-nowrap text-xs tabular-nums text-slate-400">{formatFileSize(document.file_size)}</p>
+      </td>
+
+      <td className="whitespace-nowrap px-4 py-4 text-sm text-slate-500">{formatDate(document.created_at)}</td>
+
+      <td className="px-5 py-4">
+        <div className="flex items-center justify-end gap-2">
+          {status === "processing" ? (
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-indigo-600">
+              <LoaderCircle size={14} className="animate-spin" />
+              Working…
+            </span>
+          ) : (
+            <ProcessButton status={status} onClick={onProcess} disabled={processDisabled} starting={starting} />
+          )}
+          <ChevronRight size={16} className="shrink-0 text-slate-300 transition group-hover:translate-x-0.5 group-hover:text-slate-500" aria-hidden="true" />
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+// Live progress of the current processing job, from /processing/status.
+function ProcessingProgress({ status }) {
+  // progress_percent is calculated by the backend from actual pipeline
+  // stages and completed embedding attempts.
+  const percent = Math.min(100, Math.max(0, Number(status.progress_percent) || 0));
+  const total = status.total || 0;
+  const processed = status.processed || 0;
+
+  return (
+    <div className="border-t border-slate-100 px-5 py-4" role="status" aria-live="polite">
+      <div className="flex items-center gap-3">
+        <LoaderCircle size={18} className="shrink-0 animate-spin text-indigo-600" />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-baseline justify-between gap-3">
+            <p className="truncate text-sm font-semibold text-slate-900">
+              {status.mode === "batch" ? "Processing batch" : "Processing document"}
+              {status.current_stage && (
+                <span className="font-normal text-slate-500"> · {status.current_stage}</span>
+              )}
+            </p>
+            <p className="shrink-0 text-xs tabular-nums text-slate-500">
+              <span className="font-semibold text-slate-800">{processed}</span> / {total} · {percent.toFixed(1)}%
+            </p>
+          </div>
+          <div
+            role="progressbar"
+            aria-label="Document processing progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={percent}
+            className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100"
           >
-            <X size={20} />
+            <div
+              className="h-full rounded-full bg-indigo-600 transition-[width] duration-500 ease-out"
+              style={{ width: `${percent}%` }}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-3 space-y-1.5 pl-[30px] text-xs text-slate-500">
+        {status.current_document?.title && (
+          <p className="truncate" title={status.current_document.title}>
+            <span className="font-medium text-slate-600">Now:</span> {status.current_document.title}
+          </p>
+        )}
+        {status.current_details && <p className="text-slate-400">{status.current_details}</p>}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full bg-emerald-500" /> {status.completed || 0} completed
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full bg-red-500" /> {status.failed || 0} failed
+          </span>
+          <span>{Math.max(0, total - processed)} remaining</span>
+          {(status.total_chunks || 0) > 0 && (
+            <span className="tabular-nums">
+              Embeddings {status.completed_chunks || 0}/{status.total_chunks}
+              <span className="text-slate-400">
+                {" "}
+                ({status.successful_chunks || 0} ok · {status.failed_chunks || 0} failed)
+              </span>
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Page numbers to show: always the first and last page, the current page and
+// its neighbours, with "…" for the gaps (e.g. 1 … 4 5 6 … 40).
+function pageItems(current, last) {
+  if (last <= 7) return Array.from({ length: last }, (_, index) => index + 1);
+
+  const pages = new Set([1, last, current - 1, current, current + 1]);
+  if (current <= 4) [2, 3, 4, 5].forEach((p) => pages.add(p));
+  if (current >= last - 3) [last - 4, last - 3, last - 2, last - 1].forEach((p) => pages.add(p));
+
+  const sorted = [...pages].filter((p) => p >= 1 && p <= last).sort((a, b) => a - b);
+  const items = [];
+  sorted.forEach((p, index) => {
+    if (index > 0 && p - sorted[index - 1] > 1) items.push(`gap-${p}`);
+    items.push(p);
+  });
+  return items;
+}
+
+function Pagination({ page, pageSize, total, fetching, onPageChange, onPageSizeChange }) {
+  const lastPage = Math.max(1, Math.ceil(total / pageSize));
+  const first = total ? (page - 1) * pageSize + 1 : 0;
+  const last = Math.min(page * pageSize, total);
+  const navButton =
+    "inline-flex h-8 min-w-8 items-center justify-center rounded-lg px-2 text-xs font-semibold tabular-nums transition disabled:cursor-not-allowed disabled:opacity-40";
+
+  return (
+    <div className="flex flex-col gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3 md:flex-row md:items-center md:justify-between">
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-slate-500">
+        <span className="tabular-nums">
+          Showing <span className="font-semibold text-slate-800">{first.toLocaleString()}–{last.toLocaleString()}</span> of{" "}
+          <span className="font-semibold text-slate-800">{total.toLocaleString()}</span>
+        </span>
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-medium">Rows per page</span>
+          <div role="radiogroup" aria-label="Rows per page" className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+            {PAGE_SIZES.map((size) => (
+              <button
+                key={size}
+                type="button"
+                role="radio"
+                aria-checked={pageSize === size}
+                onClick={() => onPageSizeChange(size)}
+                className={`min-w-8 rounded-md px-2 py-1 text-xs font-semibold tabular-nums transition ${
+                  pageSize === size
+                    ? "bg-indigo-600 text-white shadow-sm"
+                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                }`}
+              >
+                {size}
+              </button>
+            ))}
+          </div>
+        </div>
+        {fetching && <LoaderCircle size={15} className="animate-spin text-indigo-500" aria-label="Loading page" />}
+      </div>
+
+      {lastPage > 1 && (
+        <nav aria-label="Pagination" className="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onPageChange(page - 1)}
+            disabled={page <= 1}
+            aria-label="Previous page"
+            className={`${navButton} gap-1 border border-slate-200 bg-white text-slate-600 hover:bg-slate-100`}
+          >
+            <ChevronLeft size={15} />
+            <span className="hidden sm:inline">Prev</span>
+          </button>
+          {pageItems(page, lastPage).map((item) =>
+            typeof item === "string" ? (
+              <span key={item} className="px-1 text-xs text-slate-400" aria-hidden="true">
+                …
+              </span>
+            ) : (
+              <button
+                key={item}
+                type="button"
+                onClick={() => onPageChange(item)}
+                aria-label={`Page ${item}`}
+                aria-current={item === page ? "page" : undefined}
+                className={`${navButton} ${
+                  item === page
+                    ? "bg-indigo-600 text-white shadow-sm"
+                    : "text-slate-600 hover:bg-white hover:text-slate-900"
+                }`}
+              >
+                {item}
+              </button>
+            ),
+          )}
+          <button
+            type="button"
+            onClick={() => onPageChange(page + 1)}
+            disabled={page >= lastPage}
+            aria-label="Next page"
+            className={`${navButton} gap-1 border border-slate-200 bg-white text-slate-600 hover:bg-slate-100`}
+          >
+            <span className="hidden sm:inline">Next</span>
+            <ChevronRight size={15} />
+          </button>
+        </nav>
+      )}
+    </div>
+  );
+}
+
+function TableSkeleton() {
+  return (
+    <div aria-label="Loading documents" aria-busy="true">
+      <div className="h-10 border-b border-slate-200 bg-slate-50" />
+      {[0, 1, 2, 3, 4].map((row) => (
+        <div key={row} className="flex items-center gap-4 border-b border-slate-100 px-5 py-4 last:border-0">
+          <div className="h-9 w-9 shrink-0 animate-pulse rounded-lg bg-slate-100" />
+          <div className="flex-1 space-y-2">
+            <div className="h-3.5 animate-pulse rounded bg-slate-200" style={{ width: `${70 - row * 7}%` }} />
+            <div className="h-3 w-1/4 animate-pulse rounded bg-slate-100" />
+          </div>
+          <div className="hidden h-5 w-20 animate-pulse rounded-md bg-slate-100 sm:block" />
+          <div className="hidden h-6 w-20 animate-pulse rounded-full bg-slate-100 md:block" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function DocumentDetailsModal({ document, onClose, onProcess, processDisabled, starting }) {
+  const status = document.processing_status;
+  const title = document.title || document.original_filename;
+  const closeRef = useRef(null);
+
+  useEffect(() => {
+    closeRef.current?.focus();
+  }, []);
+
+  const links = [
+    document.source_url && { href: document.source_url, label: "Source page", Icon: ExternalLink },
+    document.pdf_url && /^https?:\/\//i.test(document.pdf_url) && {
+      href: document.pdf_url,
+      label: "Original PDF",
+      Icon: ArrowUpRight,
+    },
+    document.doi && { href: doiHref(document.doi), label: "DOI", Icon: Link2 },
+  ].filter(Boolean);
+
+  return (
+    // The backdrop is a sibling of the dialog, not its parent: dark mode restores
+    // the light palette inside [class*="bg-slate-950/"], which would turn the
+    // dialog light if it were nested in the backdrop.
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div className="absolute inset-0 bg-slate-950/50 backdrop-blur-sm" onClick={onClose} aria-hidden="true" />
+
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="document-details-title"
+        className="relative flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl animate-result-enter"
+      >
+        {/* Header */}
+        <div className="flex items-start gap-4 border-b border-slate-200 px-6 py-5">
+          <div className="min-w-0 flex-1">
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <StatusBadge status={status} />
+              <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                {sourceLabel(document.source_name)}
+              </span>
+              {document.published_date && (
+                <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+                  <CalendarDays size={13} />
+                  {formatDate(document.published_date)}
+                </span>
+              )}
+            </div>
+            <h2 id="document-details-title" className="text-xl font-bold leading-snug tracking-tight text-slate-900">
+              {title}
+            </h2>
+            {document.authors?.length > 0 && (
+              <p className="mt-2 flex items-start gap-1.5 text-sm text-slate-500">
+                <Users size={14} className="mt-0.5 shrink-0 text-slate-400" />
+                <span>{document.authors.join(", ")}</span>
+              </p>
+            )}
+          </div>
+          <button
+            ref={closeRef}
+            type="button"
+            onClick={onClose}
+            aria-label="Close details"
+            className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+          >
+            <X size={19} />
           </button>
         </div>
 
-        {/* Modal Content */}
-        <div className="space-y-6 p-6">
-          {/* Title */}
+        {/* Body */}
+        <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
+          {document.processing_error && (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3">
+              <p className="flex items-center gap-2 text-sm font-semibold text-red-700">
+                <CircleAlert size={16} />
+                Processing error
+              </p>
+              <p className="mt-1.5 whitespace-pre-wrap break-words font-mono text-xs leading-5 text-red-700">
+                {document.processing_error}
+              </p>
+            </div>
+          )}
+
           <section>
-            <label className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Title
-            </label>
-
-            <h3 className="mt-2 text-lg font-semibold leading-relaxed text-slate-900">
-              {document.title || document.original_filename}
-            </h3>
-          </section>
-
-          {/* Abstract */}
-          <section>
-            <SectionHeading title="Abstract" />
-
-            <p className="mt-3 whitespace-pre-line text-sm leading-7 text-slate-600">
-              {document.abstract || "No abstract available."}
+            <SectionHeading>Abstract</SectionHeading>
+            <p className="whitespace-pre-line text-sm leading-7 text-slate-600">
+              {document.abstract || <span className="text-slate-400">No abstract available.</span>}
             </p>
           </section>
 
-          {/* Authors */}
-          <section>
-            <SectionHeading title="Authors" icon={UserRound} />
-
-            <div className="mt-3">
-              {document.authors?.length > 0 ? (
-                <div className="flex flex-wrap gap-2">
-                  {document.authors.map((author, index) => (
-                    <span
-                      key={index}
-                      className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm text-slate-700"
-                    >
-                      {author}
-                    </span>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-sm text-slate-500">Authors not available.</p>
-              )}
-            </div>
-          </section>
-
-          {/* Publication Metadata */}
-          <section>
-            <SectionHeading title="Publication Information" />
-
-            <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <DetailItem
-                label="Publication Date"
-                value={formatDate(document.published_date)}
-                icon={Calendar}
-              />
-
-              <DetailItem label="Source" value={document.source_name || "—"} />
-
-              <DetailItem
-                label="External ID"
-                value={document.external_id || "—"}
-              />
-
-              <DetailItem label="DOI" value={document.doi || "—"} />
-            </div>
-          </section>
-
-          {/* Links */}
-          <section>
-            <SectionHeading title="External Resources" />
-
-            <div className="mt-3 flex flex-wrap gap-3">
-              {document.source_url && (
-                <ExternalLinkButton
-                  href={document.source_url}
-                  label="Source Page"
-                />
-              )}
-
-              {document.pdf_url && (
-                <ExternalLinkButton
-                  href={document.pdf_url}
-                  label="PDF Source"
-                />
-              )}
-
-              {document.doi && (
-                <ExternalLinkButton
-                  href={`https://doi.org/${document.doi}`}
-                  label="Open DOI"
-                />
-              )}
-
-              {!document.source_url && !document.pdf_url && !document.doi && (
-                <p className="text-sm text-slate-500">
-                  No external links available.
-                </p>
-              )}
-            </div>
-          </section>
-
-          {/* File Information */}
-          <section>
-            <SectionHeading title="File Information" />
-
-            <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <DetailItem
-                label="Original Filename"
-                value={document.original_filename}
-                icon={FileText}
-              />
-
-              <DetailItem
-                label="File Size"
-                value={formatFileSize(document.file_size)}
-                icon={HardDrive}
-              />
-
-              <DetailItem label="Content Type" value="application/pdf" />
-
-              <DetailItem label="File ID" value={document.document_id} />
-            </div>
-          </section>
-
-          {/* Processing */}
-          <section>
-            <SectionHeading title="Processing Information" />
-
-            <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div className="rounded-xl border border-slate-200 p-4">
-                <label className="text-xs font-medium text-slate-500">
-                  Processing Status
-                </label>
-
-                <div className="mt-2">
-                  {getStatus(document.processing_status)}
-                </div>
+          {links.length > 0 && (
+            <section>
+              <SectionHeading>Links</SectionHeading>
+              <div className="flex flex-wrap gap-2">
+                {links.map(({ href, label, Icon }) => (
+                  <a
+                    key={label}
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700"
+                  >
+                    <Icon size={14} />
+                    {label}
+                  </a>
+                ))}
               </div>
+            </section>
+          )}
 
-              <DetailItem
-                label="Stored Chunks"
-                value={document.chunk_count ?? 0}
-                icon={Layers}
+          <section>
+            <SectionHeading>Publication</SectionHeading>
+            <dl className="grid grid-cols-1 gap-x-6 sm:grid-cols-2">
+              <Detail label="Published" value={formatDate(document.published_date)} />
+              <Detail label="Source" value={sourceLabel(document.source_name)} />
+              <Detail label="DOI" value={document.doi ? doiText(document.doi) : null} mono />
+              <Detail label="External ID" value={document.external_id} mono />
+            </dl>
+          </section>
+
+          <section>
+            <SectionHeading>Processing</SectionHeading>
+            <dl className="grid grid-cols-1 gap-x-6 sm:grid-cols-2">
+              <Detail label="Status" value={<StatusBadge status={status} />} />
+              <Detail
+                label="Stored chunks"
+                value={(document.chunk_count ?? 0).toLocaleString()}
+                Icon={Layers}
               />
+              <Detail label="Processed" value={formatDateTime(document.processed_at)} />
+              <Detail label="Registered" value={formatDateTime(document.created_at)} />
+              <Detail label="Downloaded" value={formatDateTime(document.downloaded_at)} />
+            </dl>
+          </section>
 
-              <DetailItem
-                label="Processed At"
-                value={formatDateTime(document.processed_at)}
-              />
-
-              <DetailItem
-                label="Registered At"
-                value={formatDateTime(document.created_at)}
-              />
-
-              <DetailItem
-                label="Downloaded At"
-                value={formatDateTime(document.downloaded_at)}
-              />
-            </div>
-
-            {document.processing_error && (
-              <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-4">
-                <div className="flex items-center gap-2 text-sm font-semibold text-red-700">
-                  <AlertCircle size={16} />
-                  Processing Error
-                </div>
-
-                <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-red-600">
-                  {document.processing_error}
-                </p>
-              </div>
-            )}
+          <section>
+            <SectionHeading>File</SectionHeading>
+            <dl className="grid grid-cols-1 gap-x-6 sm:grid-cols-2">
+              <Detail label="Size" value={formatFileSize(document.file_size)} Icon={HardDrive} />
+              <Detail label="Type" value={document.content_type || "application/pdf"} />
+              <Detail label="Filename" value={document.original_filename} mono wide />
+              <Detail label="Document ID" value={document.document_id} mono wide />
+            </dl>
           </section>
         </div>
 
-        {/* Modal Footer */}
-        <div className="sticky bottom-0 flex justify-end border-t border-slate-200 bg-white px-6 py-4">
+        {/* Footer */}
+        <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-6 py-3.5">
+          <ProcessButton status={status} onClick={onProcess} disabled={processDisabled} starting={starting} size="md" />
           <button
+            type="button"
             onClick={onClose}
-            className="rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-slate-800"
+            className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-100"
           >
             Close
           </button>
@@ -1062,57 +1384,27 @@ function DocumentDetailsModal({
   );
 }
 
-function SectionHeading({ title, icon: Icon }) {
+function SectionHeading({ children }) {
   return (
-    <div className="flex items-center gap-2">
-      {Icon && <Icon size={16} className="text-slate-500" />}
-
-      <h4 className="text-sm font-semibold text-slate-800">{title}</h4>
-    </div>
+    <h3 className="mb-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">{children}</h3>
   );
 }
 
-function DetailItem({ label, value, icon: Icon }) {
+function Detail({ label, value, Icon, mono = false, wide = false }) {
+  const empty = value === null || value === undefined || value === "" || value === "—";
   return (
-    <div className="min-w-0 rounded-xl border border-slate-200 p-4">
-      <label className="flex items-center gap-2 text-xs font-medium text-slate-500">
-        {Icon && <Icon size={14} />}
+    <div className={`flex items-start justify-between gap-4 border-b border-slate-100 py-2.5 ${wide ? "sm:col-span-2" : ""}`}>
+      <dt className="flex shrink-0 items-center gap-1.5 text-sm text-slate-500">
+        {Icon && <Icon size={14} className="text-slate-400" />}
         {label}
-      </label>
-
-      <p className="mt-2 break-words text-sm font-medium text-slate-800">
-        {value || "—"}
-      </p>
-    </div>
-  );
-}
-
-function ExternalLinkButton({ href, label }) {
-  return (
-    <a
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium text-blue-600 transition hover:border-blue-200 hover:bg-blue-50"
-    >
-      {label}
-      <ExternalLink size={14} />
-    </a>
-  );
-}
-
-function StatCard({ title, value, icon: Icon, iconColor, iconBg }) {
-  return (
-    <div className="rounded-xl border border-slate-200 bg-white p-5">
-      <div className="flex items-center justify-between">
-        <p className="text-sm font-medium text-slate-500">{title}</p>
-
-        <div className={`rounded-lg p-2 ${iconBg} ${iconColor}`}>
-          <Icon size={20} />
-        </div>
-      </div>
-
-      <p className="mt-4 text-2xl font-semibold text-slate-900">{value}</p>
+      </dt>
+      <dd
+        className={`min-w-0 break-all text-right text-sm font-medium ${empty ? "text-slate-400" : "text-slate-800"} ${
+          mono && !empty ? "font-mono text-xs" : ""
+        }`}
+      >
+        {empty ? "—" : value}
+      </dd>
     </div>
   );
 }

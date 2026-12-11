@@ -1,11 +1,16 @@
 
 import API_BASE_URL from "./api"
 
-// Fetch registered documents.
-export async function getDocuments(limit = 20, offset = 0) {
-  const response = await fetch(
-    `${API_BASE_URL}/api/documents/?limit=${limit}&offset=${offset}`
-  )
+// Fetch one page of registered documents (newest first).
+// `search` matches across the whole library on the server; `status` filters
+// by processing status. The response also carries `total`, per-status
+// `status_counts` for the search, and whole-library totals in `library`.
+export async function getDocuments({ limit = 25, offset = 0, search = '', status = '' } = {}) {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+  if (search && search.trim()) params.set('search', search.trim())
+  if (status && status !== 'all') params.set('status', status)
+
+  const response = await fetch(`${API_BASE_URL}/api/documents/?${params}`)
 
   if (!response.ok) {
     throw new Error(`Failed to fetch documents: ${response.status}`)

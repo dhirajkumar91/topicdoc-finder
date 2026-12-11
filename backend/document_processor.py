@@ -313,9 +313,10 @@ def process_document(document_id, file_path, progress_callback=None):
 
         # Do not save incomplete chunk embeddings.
         if failures or len(successful_embeddings) != len(chunks):
+            reason = failures[0]["error"] if failures else "missing results"
             raise RuntimeError(
                 f"Chunk embedding generation incomplete: "
-                f"{len(failures)} chunk failures."
+                f"{len(failures)} chunk failures. {reason}"
             )
 
         # Step 6: Generate table embeddings.
@@ -369,9 +370,10 @@ def process_document(document_id, file_path, progress_callback=None):
             table_failures
             or len(embedded_tables) != len(tables)
         ):
+            reason = table_failures[0]["error"] if table_failures else "missing results"
             raise RuntimeError(
                 f"Table embedding generation incomplete: "
-                f"{len(table_failures)} table failures."
+                f"{len(table_failures)} table failures. {reason}"
             )
 
         # Step 7: Save pages, chunks and tables together.

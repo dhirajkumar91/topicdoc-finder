@@ -36,7 +36,7 @@ from typing import Any
 from dotenv import load_dotenv
 from google import genai
 
-from key_pool import KeyPool, collect_keys, MASK
+from key_pool import KeyPool, collect_keys, env_keys, MASK
 
 from database.search_repository import (
     get_document_chunks,
@@ -51,7 +51,8 @@ from database.search_repository import (
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_DIR / ".env", override=True)
 
-GEMINI_API_KEYS = collect_keys("GEMINI_API_KEY", "GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY2")
+# Every GEMINI_API_KEY* / GROQ_API_KEY* in .env joins its pool (see key_pool.env_keys).
+GEMINI_API_KEYS = env_keys("GEMINI_API_KEY")
 API_KEY = (GEMINI_API_KEYS[0] if GEMINI_API_KEYS else None)
 GEMINI_KEY_POOL = KeyPool(GEMINI_API_KEYS)
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
@@ -60,8 +61,7 @@ if FALLBACK_MODEL == MODEL_NAME:
     FALLBACK_MODEL = ""
 
 # Groq configuration (primary provider)
-GROQ_API_KEYS = collect_keys("GROQ_API_KEY", "GROQ_API_KEY_1", "GROQ_API_KEY_2", "GROQ_API_KEY_3", "GROQ_API_KEY_4",
-                            "GROQ_API_KEY1", "GROQ_API_KEY2", "GROQ_API_KEY3", "GROQ_API_KEY4")
+GROQ_API_KEYS = env_keys("GROQ_API_KEY")
 GROQ_API_KEY = (GROQ_API_KEYS[0] if GROQ_API_KEYS else None)
 GROQ_KEY_POOL = KeyPool(GROQ_API_KEYS)
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")

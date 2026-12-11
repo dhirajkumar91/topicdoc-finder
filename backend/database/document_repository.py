@@ -310,6 +310,165 @@ def recover_stale_documents(stale_after_minutes=30):
 
 
 
+DOCUMENT_STATUSES = ("pending", "processing", "completed", "failed")
+
+
+def _escape_like(value):
+    """Escape LIKE wildcards so user input matches literally."""
+
+    return (
+        value.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
+
+def _document_search_condition(search):
+    """
+    Build a filter matching documents whose title, filename, source, DOI,
+    external ID or authors contain every word of the search text
+    (case-insensitive). Returns None for empty search text.
+
+    Each word may match a different field, so "shu fake news" finds a
+    paper titled "Fake News ..." by author "Kai Shu".
+    """
+
+    terms = [term for term in (search or "").split() if term]
+
+    if not terms:
+        return None
+
+    conditions = []
+
+    for term in terms[:10]:
+        pattern = f"%{_escape_like(term)}%"
+        conditions.append(
+            or_(
+                Document.title.ilike(pattern, escape="\\"),
+                Document.original_filename.ilike(pattern, escape="\\"),
+                Document.source_name.ilike(pattern, escape="\\"),
+                # "semantic scholar" should match the key "semantic_scholar".
+                func.replace(Document.source_name, "_", " ").ilike(
+                    pattern, escape="\\"
+                ),
+                Document.doi.ilike(pattern, escape="\\"),
+                Document.external_id.ilike(pattern, escape="\\"),
+                func.array_to_string(Document.authors, " ").ilike(
+                    pattern, escape="\\"
+                ),
+            )
+        )
+
+    return and_(*conditions)
+
+
+def list_documents_page(limit=25, offset=0, search=None, status=None):
+    """
+    One page of the document library, newest first, plus the counts the
+    admin Documents page needs.
+
+    Args:
+        limit: Page size.
+        offset: Number of matching documents to skip.
+        search: Optional text matched against title, filename, source,
+            DOI, external ID and authors (every word must match).
+        status: Optional processing status to filter by.
+
+    Returns:
+        {
+            "documents": [...],            # this page
+            "total": int,                  # documents matching search + status
+            "status_counts": {...},        # matches per status for the search
+                                           # (ignores the status filter)
+            "library": {...},              # whole-library totals
+        }
+    """
+
+    search_condition = _document_search_condition(search)
+
+    with SessionLocal() as session:
+
+        # Documents matching the search, per status (for the filter tabs).
+        status_query = select(
+            Document.processing_status,
+            func.count(),
+        ).group_by(Document.processing_status)
+
+        if search_condition is not None:
+            status_query = status_query.where(search_condition)
+
+        status_counts = {status_name: 0 for status_name in DOCUMENT_STATUSES}
+
+        for status_name, count in session.execute(status_query):
+            status_counts[status_name] = count
+
+        status_counts["all"] = sum(
+            status_counts[status_name] for status_name in DOCUMENT_STATUSES
+        )
+
+        total = (
+            status_counts.get(status, 0)
+            if status in DOCUMENT_STATUSES
+            else status_counts["all"]
+        )
+
+        # Whole-library totals (for the stat cards). Without a search these
+        # are the status counts above, so only size and chunks are queried.
+        if search_condition is None:
+            library_counts = dict(status_counts)
+        else:
+            library_counts = {status_name: 0 for status_name in DOCUMENT_STATUSES}
+
+            for status_name, count in session.execute(
+                select(Document.processing_status, func.count())
+                .group_by(Document.processing_status)
+            ):
+                library_counts[status_name] = count
+
+            library_counts["all"] = sum(
+                library_counts[status_name] for status_name in DOCUMENT_STATUSES
+            )
+
+        total_size, total_chunks = session.execute(
+            select(
+                func.coalesce(func.sum(Document.file_size), 0),
+                func.coalesce(func.sum(Document.chunk_count), 0),
+            )
+        ).one()
+
+        # The page itself.
+        page_query = select(Document)
+
+        if search_condition is not None:
+            page_query = page_query.where(search_condition)
+
+        if status in DOCUMENT_STATUSES:
+            page_query = page_query.where(Document.processing_status == status)
+
+        documents = session.scalars(
+            page_query
+            # id breaks ties so pages never overlap or skip rows.
+            .order_by(Document.created_at.desc(), Document.id.desc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+
+        return {
+            "documents": [serialize_document(document) for document in documents],
+            "total": total,
+            "status_counts": status_counts,
+            "library": {
+                "total": library_counts["all"],
+                "pending": library_counts["pending"],
+                "processing": library_counts["processing"],
+                "completed": library_counts["completed"],
+                "failed": library_counts["failed"],
+                "total_size": int(total_size),
+                "total_chunks": int(total_chunks),
+            },
+        }
+
+
 def get_all_documents(limit=20, offset=0):
     """
     Retrieve registered documents with pagination.
@@ -325,50 +484,53 @@ def get_all_documents(limit=20, offset=0):
     with SessionLocal() as session:
         documents = session.scalars(
             select(Document)
-            .order_by(Document.created_at.desc())
+            .order_by(Document.created_at.desc(), Document.id.desc())
             .limit(limit)
             .offset(offset)
         ).all()
 
-        return [
-            {
-                "document_id": str(document.id),
-                "title": document.title,
-                "abstract": document.abstract,
-                "authors": document.authors,
-                "published_date": (
-                    document.published_date.isoformat()
-                    if document.published_date
-                    else None
-                ),
-                "source_name": document.source_name,
-                "external_id": document.external_id,
-                "doi": document.doi,
-                "source_url": document.source_url,
-                "pdf_url": document.pdf_url,
-                "original_filename": document.original_filename,
-                "file_size": document.file_size,
-                "processing_status": document.processing_status,
-                "chunk_count": document.chunk_count,
-                "processed_at": (
-                    document.processed_at.isoformat()
-                    if document.processed_at
-                    else None
-                ),
-                "processing_error": document.processing_error,
-                "downloaded_at": (
-                    document.downloaded_at.isoformat()
-                    if document.downloaded_at
-                    else None
-                ),
-                "created_at": (
-                    document.created_at.isoformat()
-                    if document.created_at
-                    else None
-                ),
-            }
-            for document in documents
-        ]
+        return [serialize_document(document) for document in documents]
+
+
+def serialize_document(document):
+    """Document metadata as returned by the documents API."""
+
+    return {
+        "document_id": str(document.id),
+        "title": document.title,
+        "abstract": document.abstract,
+        "authors": document.authors,
+        "published_date": (
+            document.published_date.isoformat()
+            if document.published_date
+            else None
+        ),
+        "source_name": document.source_name,
+        "external_id": document.external_id,
+        "doi": document.doi,
+        "source_url": document.source_url,
+        "pdf_url": document.pdf_url,
+        "original_filename": document.original_filename,
+        "file_size": document.file_size,
+        "processing_status": document.processing_status,
+        "chunk_count": document.chunk_count,
+        "processed_at": (
+            document.processed_at.isoformat()
+            if document.processed_at
+            else None
+        ),
+        "processing_error": document.processing_error,
+        "downloaded_at": (
+            document.downloaded_at.isoformat()
+            if document.downloaded_at
+            else None
+        ),
+        "created_at": (
+            document.created_at.isoformat()
+            if document.created_at
+            else None
+        ),
+    }
 
 
 

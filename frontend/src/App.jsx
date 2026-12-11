@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import { BrowserRouter, Navigate, Routes, Route } from 'react-router-dom'
 
 import SearchWorkspace from './pages/SearchWorkspace'
 import ResearchDiscovery from './pages/ResearchDiscovery'
@@ -27,7 +27,8 @@ function App() {
 
         {/* Admin workspace */}
         <Route path="/admin" element={<AdminLayout />}>
-          <Route index element={<div>Admin Dashboard</div>} />
+          {/* No separate dashboard: Documents is the admin home */}
+          <Route index element={<Navigate to="documents" replace />} />
           <Route path="discovery" element={<ResearchDiscovery />} />
           <Route path="documents" element={<Documents />} />
         </Route>
