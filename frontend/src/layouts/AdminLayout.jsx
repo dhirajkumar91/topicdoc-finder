@@ -7,7 +7,6 @@ import {
   LayoutDashboard,
   Settings,
   Menu,
-  X,
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react'
@@ -74,26 +73,59 @@ export default function AdminLayout() {
           isMobileOpen ? 'translate-x-0' : '-translate-x-full'
         } ${sidebar.isResizing ? 'md:select-none md:transition-none' : ''}`}
       >
-        {/* Pinned top section: brand header */}
-        <div className={`flex h-16 shrink-0 items-center border-b border-slate-200 ${
-          isCompact ? 'justify-center px-2' : 'gap-3 px-4'
+        {/* Pinned top section: brand header with the sidebar open/close control */}
+        <div className={`flex h-14 shrink-0 items-center ${
+          isCompact ? 'justify-center px-2' : 'gap-2 px-3'
         }`}>
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
-            <BookOpen size={20} />
-          </div>
-          {!isCompact && (
-            <span className="min-w-0 truncate text-lg font-bold tracking-tight">
-              TopicDoc <span className="text-indigo-600">Finder</span>
-            </span>
+          {isCompact ? (
+            // Rail: the logo doubles as the "open sidebar" button; hovering swaps in the panel icon.
+            <button
+              type="button"
+              onClick={sidebar.toggle}
+              aria-label="Open sidebar"
+              title="Open sidebar"
+              aria-expanded={false}
+              aria-controls="admin-sidebar"
+              className="group relative flex h-9 w-9 items-center justify-center rounded-xl focus-visible:outline-2 focus-visible:outline-indigo-500"
+            >
+              <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
+                <BookOpen size={20} />
+              </span>
+              <span className="absolute inset-0 flex items-center justify-center rounded-xl text-slate-600 opacity-0 transition-opacity hover:bg-slate-100 group-hover:opacity-100 group-focus-visible:opacity-100">
+                <PanelLeftOpen size={20} />
+              </span>
+            </button>
+          ) : (
+            <>
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
+                  <BookOpen size={20} />
+                </div>
+                <span className="min-w-0 truncate text-lg font-bold tracking-tight">
+                  TopicDoc <span className="text-indigo-600">Finder</span>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={sidebar.toggle}
+                aria-label="Close sidebar"
+                title="Close sidebar"
+                aria-expanded={true}
+                aria-controls="admin-sidebar"
+                className="ml-auto hidden shrink-0 rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 md:inline-flex"
+              >
+                <PanelLeftClose size={20} />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsMobileOpen(false)}
+                aria-label="Close navigation menu"
+                className="ml-auto shrink-0 rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 md:hidden"
+              >
+                <PanelLeftClose size={20} />
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            onClick={() => setIsMobileOpen(false)}
-            aria-label="Close navigation menu"
-            className="ml-auto rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 md:hidden"
-          >
-            <X size={19} />
-          </button>
         </div>
 
         {/* Scrollable middle section: navigation (only this area scrolls) */}
@@ -163,8 +195,9 @@ export default function AdminLayout() {
       </aside>
 
       <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex h-16 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4 sm:px-6 lg:px-8">
-          <div className="flex min-w-0 items-center gap-3">
+        {/* Borderless top row: no title bar, just the controls floating over the page */}
+        <header className="flex h-14 shrink-0 items-center justify-between bg-transparent px-4 sm:px-6">
+          <div className="flex min-w-0 items-center">
             <button
               type="button"
               onClick={() => setIsMobileOpen(true)}
@@ -175,18 +208,6 @@ export default function AdminLayout() {
             >
               <Menu size={21} />
             </button>
-            <button
-              type="button"
-              onClick={sidebar.toggle}
-              aria-label={sidebar.isRail ? 'Expand sidebar' : 'Collapse sidebar'}
-              title={sidebar.isRail ? 'Expand sidebar' : 'Collapse sidebar'}
-              aria-expanded={!sidebar.isRail}
-              aria-controls="admin-sidebar"
-              className="hidden rounded-lg p-2 text-slate-600 transition hover:bg-slate-100 md:inline-flex"
-            >
-              {sidebar.isRail ? <PanelLeftOpen size={20} /> : <PanelLeftClose size={20} />}
-            </button>
-            <p className="truncate text-sm font-medium text-slate-600">Administration Workspace</p>
           </div>
           <div className="flex shrink-0 items-center gap-3">
             <div className="flex items-center gap-2">
